@@ -1,7 +1,11 @@
 """
-UD Projections Explorer
+UD Projections Explorer  (batters + pitchers)
 Run:  streamlit run app.py
 Deps: pip install streamlit pandas plotly numpy
+
+Expects, next to this file (or upload them in the sidebar):
+  - "MLB UD Projs - Oopsy.csv"   (batters)
+  - "Pitcher Projs - OOPSY.csv"   (pitchers)
 """
 import io
 import os
@@ -15,42 +19,7 @@ import streamlit as st
 
 st.set_page_config(page_title="UD Projections Explorer", layout="wide")
 
-DEFAULT_CSV = "MLB UD Projs - Oopsy.csv"  # used if no file is uploaded and this file exists
-
-# Edit these to match your scoring. Also adjustable live in the sidebar.
-# Anything the weights don't explain shows up as "Other / unexplained" so the
-# breakdown always sums to the UD Pts column.
-DEFAULT_WEIGHTS = {
-    "1B": 3.0, "2B": 6.0, "3B": 8.0, "HR": 10.0,
-    "R": 2.0, "RBI": 2.0, "BB": 3.0, "IBB": 3.0, "HBP": 3.0, "SB": 4.0,
-    "SO": 0.0, "SF": 0.0, "SH": 0.0, "CS": 0.0,
-}
-LABELS = {
-    "1B": "Singles", "2B": "Doubles", "3B": "Triples", "HR": "Home runs",
-    "R": "Runs", "RBI": "RBI", "BB": "Walks", "HBP": "HBP", "SB": "Steals",
-    "IBB": "IBB", "SO": "Strikeouts", "SF": "Sac flies", "SH": "Sac bunts",
-    "CS": "Caught stealing",
-}
 NON_NUMERIC = ["Name", "Team"]
-
-# Baseball Savant batting percentile order (as on a player's Savant page), limited to the
-# columns in the CSV. (CSV column name, label shown on chart). The CSV values are already
-# percentiles (0-100), so they're plotted as-is. Matching ignores case/spaces/punctuation
-# except "%", so "Hard Hit%" and "Hard Hit %" both match.
-SAVANT_METRICS = [
-    ("xWOBA", "xwOBA"),
-    ("xBA", "xBA"),
-    ("xSLG", "xSLG"),
-    ("Avg Exit Velo", "Avg Exit Velocity"),
-    ("Barrel %", "Barrel %"),
-    ("Hard Hit%", "Hard-Hit %"),
-    ("Bat Speed", "Bat Speed"),
-    ("Squared Up %", "Squared-Up %"),
-    ("Chase %", "Chase %"),
-    ("Whiff %", "Whiff %"),
-    ("K%", "K %"),
-    ("BB%", "BB %"),
-]
 SV_PREFIX = "sv::"  # internal prefix so Savant columns never collide with projection columns
 
 
@@ -58,54 +27,7 @@ def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9%]", "", str(name).lower())
 
 
-# ----------------------------------------------------------------- data
-@st.cache_data(show_spinner=False)
-def load_data(raw: bytes) -> pd.DataFrame:
-    df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python")  # auto-detects comma/tab
-    df.columns = [c.strip() for c in df.columns]
-
-    # Savant percentile columns -> internal names; "n/a", blanks, "85%" etc. -> number or NaN
-    lookup = {_norm(c): c for c in df.columns}
-    for csv_col, label in SAVANT_METRICS:
-        src = lookup.get(_norm(csv_col))
-        if src is not None:
-            df = df.rename(columns={src: SV_PREFIX + label})
-            df[SV_PREFIX + label] = pd.to_numeric(
-                df[SV_PREFIX + label].astype(str).str.replace("%", "", regex=False).str.strip(),
-                errors="coerce")
-
-    for c in df.columns:
-        if c not in NON_NUMERIC and not c.startswith(SV_PREFIX):
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=["Name"]).copy()  # drop blank rows
-    df["Name"] = df["Name"].astype(str).str.strip()
-    df["Team"] = df["Team"].fillna("N/A").astype(str).str.strip()
-    if "UD Pts/PA" not in df.columns and {"UD Pts", "PA"} <= set(df.columns):
-        df["UD Pts/PA"] = df["UD Pts"] / df["PA"]
-    df = df.dropna(subset=["UD Pts", "UD Pts/PA", "PA"]).reset_index(drop=True)
-    df["Label"] = df["Name"] + " (" + df["Team"] + ")"  # unique-ish key for lookups
-    return df
-
-
-def breakdown(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
-    """Points contributed by each stat, plus an 'Other / unexplained' remainder."""
-    out = pd.DataFrame(index=df.index)
-    for stat, w in weights.items():
-        if stat in df.columns and w != 0:
-            out[LABELS[stat]] = df[stat].fillna(0) * w
-    out["Other / unexplained"] = df["UD Pts"] - out.sum(axis=1)
-    return out
-
-
-def stat_counts(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
-    """Raw stat totals for each component that has a non-zero weight."""
-    out = pd.DataFrame(index=df.index)
-    for stat, w in weights.items():
-        if stat in df.columns and w != 0:
-            out[LABELS[stat]] = df[stat].fillna(0)
-    return out
-
-
+# ================================================================= shared helpers
 def pct_color(p: float) -> str:
     """Baseball Savant-style blue -> gray -> red scale."""
     stops = [(0, (54, 97, 173)), (50, (150, 155, 170)), (100, (214, 34, 53))]
@@ -118,10 +40,10 @@ def pct_color(p: float) -> str:
     return "rgb(214,34,53)"
 
 
-def savant_values(row) -> dict:
+def savant_values(row, metrics) -> dict:
     """Savant percentiles for one player in page order; NaN where missing / not qualified."""
     return {label: pd.to_numeric(row.get(SV_PREFIX + label, np.nan), errors="coerce")
-            for _, label in SAVANT_METRICS}
+            for _, label in metrics}
 
 
 def savant_chart(pcts: dict, title: str, show_labels: bool = True, row_h: int = 58,
@@ -166,240 +88,633 @@ def pct_rank(series: pd.Series) -> pd.Series:
     return series.rank(pct=True) * 100
 
 
-# ----------------------------------------------------------------- sidebar
-st.sidebar.title("Projections")
-upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"])
 
-if upload is not None:
-    raw = upload.getvalue()
-elif os.path.exists(DEFAULT_CSV):
-    with open(DEFAULT_CSV, "rb") as f:
-        raw = f.read()
-    st.sidebar.caption(f"Using `{DEFAULT_CSV}`")
-else:
-    st.title("UD Projections Explorer")
-    st.info("Upload a projections CSV in the sidebar to get started.")
-    st.stop()
+# ================================================================= batters
+H_DEFAULT_CSV = "MLB UD Projs - Oopsy.csv"  # used if no file is uploaded and this file exists
 
-data = load_data(raw)
-missing = [c for c in ["Name", "Team", "UD Pts", "UD Pts/PA", "PA"] if c not in data.columns]
-if missing:
-    st.error(f"CSV is missing required columns: {missing}")
-    st.stop()
+# Edit these to match your scoring. Also adjustable live in the sidebar.
+# Anything the weights don't explain shows up as "Other / unexplained" so the
+# breakdown always sums to the UD Pts column.
+H_DEFAULT_WEIGHTS = {
+    "1B": 3.0, "2B": 6.0, "3B": 8.0, "HR": 10.0,
+    "R": 2.0, "RBI": 2.0, "BB": 3.0, "IBB": 3.0, "HBP": 3.0, "SB": 4.0,
+    "SO": 0.0, "SF": 0.0, "SH": 0.0, "CS": 0.0,
+}
+H_LABELS = {
+    "1B": "Singles", "2B": "Doubles", "3B": "Triples", "HR": "Home runs",
+    "R": "Runs", "RBI": "RBI", "BB": "Walks", "HBP": "HBP", "SB": "Steals",
+    "IBB": "IBB", "SO": "Strikeouts", "SF": "Sac flies", "SH": "Sac bunts",
+    "CS": "Caught stealing",
+}
 
-min_pa = st.sidebar.slider(
-    "Minimum PA", 0, int(data["PA"].max()), int(min(100, data["PA"].max())), step=10
-)
-all_teams = sorted(data["Team"].unique())
-teams_sel = st.sidebar.multiselect("Teams (empty = all)", all_teams)
+# Baseball Savant batting percentile order (as on a player's Savant page), limited to the
+# columns in the CSV. (CSV column name, label shown on chart). The CSV values are already
+# percentiles (0-100), so they're plotted as-is. Matching ignores case/spaces/punctuation
+# except "%", so "Hard Hit%" and "Hard Hit %" both match.
+H_SAVANT_METRICS = [
+    ("xWOBA", "xwOBA"),
+    ("xBA", "xBA"),
+    ("xSLG", "xSLG"),
+    ("Avg Exit Velo", "Avg Exit Velocity"),
+    ("Barrel %", "Barrel %"),
+    ("Hard Hit%", "Hard-Hit %"),
+    ("Bat Speed", "Bat Speed"),
+    ("Squared Up %", "Squared-Up %"),
+    ("Chase %", "Chase %"),
+    ("Whiff %", "Whiff %"),
+    ("K%", "K %"),
+    ("BB%", "BB %"),
+]
 
-with st.sidebar.expander("Scoring weights"):
-    weights = {
-        stat: st.number_input(LABELS[stat], value=w, step=0.5, key=f"w_{stat}")
-        for stat, w in DEFAULT_WEIGHTS.items()
-    }
 
-# `pool` = everyone above the PA floor (used for percentiles / comparisons)
-# `view` = pool further narrowed by team filter (used for leaderboard / team tabs)
-pool = data[data["PA"] >= min_pa].copy()
-pool["UD Pts pctile"] = pct_rank(pool["UD Pts"])
-pool["UD Pts/PA pctile"] = pct_rank(pool["UD Pts/PA"])
-pool["UD Pts rank"] = pool["UD Pts"].rank(ascending=False, method="min").astype(int)
-pool["UD Pts/PA rank"] = pool["UD Pts/PA"].rank(ascending=False, method="min").astype(int)
-view = pool[pool["Team"].isin(teams_sel)] if teams_sel else pool
+# ----------------------------------------------------------------- data
+@st.cache_data(show_spinner=False)
+def h_load_data(raw: bytes) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python")  # auto-detects comma/tab
+    df.columns = [c.strip() for c in df.columns]
 
-st.title("UD Projections Explorer")
-st.caption(f"{len(pool)} players with ≥ {min_pa} PA  ·  {len(view)} after team filter")
+    # Savant percentile columns -> internal names; "n/a", blanks, "85%" etc. -> number or NaN
+    lookup = {_norm(c): c for c in df.columns}
+    for csv_col, label in H_SAVANT_METRICS:
+        src = lookup.get(_norm(csv_col))
+        if src is not None:
+            df = df.rename(columns={src: SV_PREFIX + label})
+            df[SV_PREFIX + label] = pd.to_numeric(
+                df[SV_PREFIX + label].astype(str).str.replace("%", "", regex=False).str.strip(),
+                errors="coerce")
 
-tab_lb, tab_lookup, tab_cmp, tab_team = st.tabs(
-    ["🏆 Leaderboard", "🔍 Player lookup", "⚖️ Compare", "🏟️ Teams"]
-)
+    for c in df.columns:
+        if c not in NON_NUMERIC and not c.startswith(SV_PREFIX):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["Name"]).copy()  # drop blank rows
+    df["Name"] = df["Name"].astype(str).str.strip()
+    df["Team"] = df["Team"].fillna("N/A").astype(str).str.strip()
+    if "UD Pts/PA" not in df.columns and {"UD Pts", "PA"} <= set(df.columns):
+        df["UD Pts/PA"] = df["UD Pts"] / df["PA"]
+    df = df.dropna(subset=["UD Pts", "UD Pts/PA", "PA"]).reset_index(drop=True)
+    df["Label"] = df["Name"] + " (" + df["Team"] + ")"  # unique-ish key for lookups
+    return df
 
-# ----------------------------------------------------------------- leaderboard
-with tab_lb:
-    c1, c2 = st.columns([1, 2])
-    metric = c1.radio("Metric", ["UD Pts", "UD Pts/PA"], horizontal=True)
-    n = c2.slider("Top N", 5, min(100, max(5, len(view))), min(25, max(5, len(view))))
 
-    top = view.sort_values(metric, ascending=False).head(n)
-    fig = px.bar(
-        top, x=metric, y="Label", color="Team", orientation="h",
-        category_orders={"Label": top["Label"].tolist()},
-        hover_data={"PA": True, "UD Pts": ":.0f", "UD Pts/PA": ":.3f", "Label": False},
-    )
-    fig.update_yaxes(title=None)
-    fig.update_layout(height=max(350, 22 * len(top) + 120), legend_title_text="Team")
-    st.plotly_chart(fig, use_container_width=True)
+def h_breakdown(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
+    """Points contributed by each stat, plus an 'Other / unexplained' remainder."""
+    out = pd.DataFrame(index=df.index)
+    for stat, w in weights.items():
+        if stat in df.columns and w != 0:
+            out[H_LABELS[stat]] = df[stat].fillna(0) * w
+    out["Other / unexplained"] = df["UD Pts"] - out.sum(axis=1)
+    return out
 
-    cols = ["Name", "Team", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
-    st.dataframe(
-        top[cols].reset_index(drop=True),
-        use_container_width=True, hide_index=True,
-        column_config={
-            "UD Pts": st.column_config.NumberColumn(format="%.0f"),
-            "UD Pts/PA": st.column_config.NumberColumn(format="%.3f"),
-        },
-    )
 
-# ----------------------------------------------------------------- lookup
-with tab_lookup:
-    labels = sorted(pool["Label"])
-    if not labels:
-        st.warning("No players match the current PA filter.")
+def h_stat_counts(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
+    """Raw stat totals for each component that has a non-zero weight."""
+    out = pd.DataFrame(index=df.index)
+    for stat, w in weights.items():
+        if stat in df.columns and w != 0:
+            out[H_LABELS[stat]] = df[stat].fillna(0)
+    return out
+
+
+
+
+def batters():
+    # ----------------------------------------------------------------- sidebar
+    st.sidebar.title("Projections")
+    upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="h_upload")
+
+    if upload is not None:
+        raw = upload.getvalue()
+    elif os.path.exists(H_DEFAULT_CSV):
+        with open(H_DEFAULT_CSV, "rb") as f:
+            raw = f.read()
+        st.sidebar.caption(f"Using `{H_DEFAULT_CSV}`")
     else:
-        pick = st.selectbox("Search player (type to filter)", labels, index=None,
-                            placeholder="Start typing a name…")
-        if pick:
-            p = pool[pool["Label"] == pick].iloc[0]
-            m = st.columns(5)
-            m[0].metric("UD Pts", f"{p['UD Pts']:.0f}", f"#{p['UD Pts rank']} of {len(pool)}", delta_color="off")
-            m[1].metric("UD Pts/PA", f"{p['UD Pts/PA']:.3f}", f"#{p['UD Pts/PA rank']} of {len(pool)}", delta_color="off")
-            m[2].metric("PA", f"{p['PA']:.0f}")
-            m[3].metric("G", f"{p['G']:.0f}" if "G" in p else "–")
-            m[4].metric("Team", p["Team"])
+        st.info("Upload a projections CSV in the sidebar to get started.")
+        st.stop()
 
-            left, right = st.columns(2)
+    data = h_load_data(raw)
+    missing = [c for c in ["Name", "Team", "UD Pts", "UD Pts/PA", "PA"] if c not in data.columns]
+    if missing:
+        st.error(f"CSV is missing required columns: {missing}")
+        st.stop()
 
-            sel_row = pool[pool["Label"] == pick]
-            bd = breakdown(sel_row, weights).iloc[0]
-            cn = stat_counts(sel_row, weights).iloc[0]
-            bd = bd[bd.abs() > 1e-9].sort_values()
-            hover = [f"{k}: {cn[k]:.0f}" if k in cn.index else f"{k}: {bd[k]:.0f} pts"
-                     for k in bd.index]
-            labels_txt = [f"{bd[k]:.0f} ({cn[k]:.0f})" if k in cn.index else f"{bd[k]:.0f}"
-                          for k in bd.index]
-            fig = go.Figure(go.Bar(
-                x=bd.values, y=bd.index, orientation="h",
-                marker_color=["#c0392b" if k.startswith("Other") else "#2e86de" for k in bd.index],
-                text=labels_txt, textposition="outside", cliponaxis=False,
-                hovertext=hover, hoverinfo="text",
-            ))
-            lo = min(0, bd.min() * 1.3)
-            hi = max(0, bd.max() * 1.3)
-            fig.update_layout(title="Points breakdown — pts (count)", height=460,
-                              xaxis=dict(range=[lo, hi]), margin=dict(r=40))
-            left.plotly_chart(fig, use_container_width=True)
-            if abs(bd.get("Other / unexplained", 0)) > 1:
-                left.caption("⚠️ 'Other / unexplained' is non-trivial — your scoring weights "
-                             "probably don't match the source of the UD Pts column.")
+    min_pa = st.sidebar.slider(
+        "Minimum PA", 0, int(data["PA"].max()), int(min(100, data["PA"].max())), step=10, key="h_minpa"
+    )
+    all_teams = sorted(data["Team"].unique())
+    teams_sel = st.sidebar.multiselect("Teams (empty = all)", all_teams, key="h_teams")
 
-            pcts = {"UD Pts": p["UD Pts pctile"], "UD Pts/PA": p["UD Pts/PA pctile"]}
-            for stat in ["HR", "R", "RBI", "SB", "BB"]:
-                if stat in pool.columns:
-                    pcts[f"{stat} / PA"] = pct_rank(pool[stat] / pool["PA"])[p.name]
-            if {"H", "AB"} <= set(pool.columns):
-                pcts["AVG"] = pct_rank(pool["H"] / pool["AB"])[p.name]
-            if "SO" in pool.columns:  # inverted: fewer strikeouts = higher percentile
-                pcts["K%"] = pct_rank(-(pool["SO"] / pool["PA"]))[p.name]
-            pcts = {k: v for k, v in pcts.items() if pd.notna(v)}
-            right.plotly_chart(
-                savant_chart(pcts, f"Percentile vs. {len(pool)} players (≥ {min_pa} PA)"),
-                use_container_width=True)
+    with st.sidebar.expander("Scoring weights"):
+        weights = {
+            stat: st.number_input(H_LABELS[stat], value=w, step=0.5, key=f"h_w_{stat}")
+            for stat, w in H_DEFAULT_WEIGHTS.items()
+        }
 
-            # ---- Baseball Savant percentiles (full width)
-            st.subheader("Baseball Savant percentile rankings")
-            sv = savant_values(p)
-            if all(pd.isna(v) for v in sv.values()):
-                st.caption("No Savant data for this player (not a qualified hitter).")
-            st.plotly_chart(savant_chart(sv, "Batting", row_h=46), use_container_width=True)
+    # `pool` = everyone above the PA floor (used for percentiles / comparisons)
+    # `view` = pool further narrowed by team filter (used for leaderboard / team tabs)
+    pool = data[data["PA"] >= min_pa].copy()
+    pool["UD Pts pctile"] = pct_rank(pool["UD Pts"])
+    pool["UD Pts/PA pctile"] = pct_rank(pool["UD Pts/PA"])
+    pool["UD Pts rank"] = pool["UD Pts"].rank(ascending=False, method="min").astype(int)
+    pool["UD Pts/PA rank"] = pool["UD Pts/PA"].rank(ascending=False, method="min").astype(int)
+    view = pool[pool["Team"].isin(teams_sel)] if teams_sel else pool
 
-            with st.expander("Full projection line"):
-                drop = ["Label"] + [c for c in p.index if str(c).startswith(SV_PREFIX)]
-                st.dataframe(p.drop(drop).astype(str).to_frame("Value"), use_container_width=True)
+    st.caption(f"{len(pool)} players with ≥ {min_pa} PA  ·  {len(view)} after team filter")
 
-# ----------------------------------------------------------------- compare
-with tab_cmp:
-    picks = st.multiselect("Pick 2–5 players", sorted(pool["Label"]), max_selections=5)
-    if len(picks) < 2:
-        st.info("Select at least two players to compare.")
-    else:
-        sel = pool[pool["Label"].isin(picks)]
-        bd = breakdown(sel, weights)
-        cn = stat_counts(sel, weights)
-        bd["Player"] = sel["Label"]
-        cn["Player"] = sel["Label"]
-        long = bd.melt(id_vars="Player", var_name="Component", value_name="Pts")
-        cl = cn.melt(id_vars="Player", var_name="Component", value_name="Count")
-        long = long.merge(cl, on=["Player", "Component"], how="left")
-        long = long[long.groupby("Component")["Pts"].transform(lambda s: s.abs().max()) > 1e-9]
-        long["Hover"] = long.apply(
-            lambda r: f"{r['Count']:.0f}" if pd.notna(r["Count"]) else f"{r['Pts']:.0f} pts", axis=1)
+    tab_lb, tab_lookup, tab_cmp, tab_team = st.tabs(
+        ["Leaderboard", "Player lookup", "Compare", "Teams"]
+    )
 
-        fig = px.bar(long, x="Component", y="Pts", color="Player", barmode="group",
-                     title="Points breakdown", custom_data=["Hover"])
-        fig.update_traces(hovertemplate="%{x}: %{customdata[0]}<extra>%{fullData.name}</extra>")
+    # ----------------------------------------------------------------- leaderboard
+    with tab_lb:
+        c1, c2 = st.columns([1, 2])
+        metric = c1.radio("Metric", ["UD Pts", "UD Pts/PA"], horizontal=True, key="h_metric")
+        n = c2.slider("Top N", 5, min(100, max(5, len(view))), min(25, max(5, len(view))), key="h_topn")
+
+        top = view.sort_values(metric, ascending=False).head(n)
+        fig = px.bar(
+            top, x=metric, y="Label", color="Team", orientation="h",
+            category_orders={"Label": top["Label"].tolist()},
+            hover_data={"PA": True, "UD Pts": ":.0f", "UD Pts/PA": ":.3f", "Label": False},
+        )
+        fig.update_yaxes(title=None)
+        fig.update_layout(height=max(350, 22 * len(top) + 120), legend_title_text="Team")
         st.plotly_chart(fig, use_container_width=True)
 
-        # Radar of per-PA rate percentiles
-        rate_cols = {}
-        for stat in ["HR", "SB", "BB", "R", "RBI", "H", "2B", "3B"]:
-            if stat in pool.columns:
-                rate_cols[f"{stat}/PA"] = pool[stat] / pool["PA"]
-        if "SO" in pool.columns:
-            rate_cols["K%"] = 1 - pool["SO"] / pool["PA"]
-        rates = pd.DataFrame(rate_cols)
-        rate_pct = rates.apply(pct_rank)
-        rate_pct["UD Pts/PA"] = pool["UD Pts/PA pctile"]
+        cols = ["Name", "Team", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
+        st.dataframe(
+            top[cols].reset_index(drop=True),
+            use_container_width=True, hide_index=True,
+            column_config={
+                "UD Pts": st.column_config.NumberColumn(format="%.0f"),
+                "UD Pts/PA": st.column_config.NumberColumn(format="%.3f"),
+            },
+        )
 
-        fig_r = go.Figure()
-        cats = list(rate_pct.columns)
-        for idx, row in sel.iterrows():
-            vals = rate_pct.loc[idx, cats].tolist()
-            fig_r.add_trace(go.Scatterpolar(r=vals + vals[:1], theta=cats + cats[:1],
-                                            fill="toself", name=row["Label"], opacity=0.55))
-        fig_r.update_layout(polar=dict(radialaxis=dict(range=[0, 100])),
-                            title="Per-PA rate percentiles (vs. pool)", height=500)
-        st.plotly_chart(fig_r, use_container_width=True)
+    # ----------------------------------------------------------------- lookup
+    with tab_lookup:
+        labels = sorted(pool["Label"])
+        if not labels:
+            st.warning("No players match the current PA filter.")
+        else:
+            pick = st.selectbox("Search player (type to filter)", labels, index=None, key="h_pick",
+                                placeholder="Start typing a name…")
+            if pick:
+                p = pool[pool["Label"] == pick].iloc[0]
+                m = st.columns(5)
+                m[0].metric("UD Pts", f"{p['UD Pts']:.0f}", f"#{p['UD Pts rank']} of {len(pool)}", delta_color="off")
+                m[1].metric("UD Pts/PA", f"{p['UD Pts/PA']:.3f}", f"#{p['UD Pts/PA rank']} of {len(pool)}", delta_color="off")
+                m[2].metric("PA", f"{p['PA']:.0f}")
+                m[3].metric("G", f"{p['G']:.0f}" if "G" in p else "–")
+                m[4].metric("Team", p["Team"])
 
-        st.subheader("Baseball Savant percentile rankings")
-        sv_cols = st.columns(len(sel))
-        for i, (col, (_, row)) in enumerate(zip(sv_cols, sel.iterrows())):
-            sv = savant_values(row)
-            col.plotly_chart(
-                savant_chart(sv, row["Name"], show_labels=(i == 0), row_h=46, marker=28),
-                use_container_width=True, key=f"sv_cmp_{i}")
-            if all(pd.isna(v) for v in sv.values()):
-                col.caption("No Savant data (not qualified).")
+                left, right = st.columns(2)
 
-        show = ["Label", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
-        st.dataframe(sel[show].set_index("Label"), use_container_width=True,
-                     column_config={"UD Pts": st.column_config.NumberColumn(format="%.0f"),
-                                    "UD Pts/PA": st.column_config.NumberColumn(format="%.3f")})
+                sel_row = pool[pool["Label"] == pick]
+                bd = h_breakdown(sel_row, weights).iloc[0]
+                cn = h_stat_counts(sel_row, weights).iloc[0]
+                bd = bd[bd.abs() > 1e-9].sort_values()
+                hover = [f"{k}: {cn[k]:.0f}" if k in cn.index else f"{k}: {bd[k]:.0f} pts"
+                         for k in bd.index]
+                labels_txt = [f"{bd[k]:.0f} ({cn[k]:.0f})" if k in cn.index else f"{bd[k]:.0f}"
+                              for k in bd.index]
+                fig = go.Figure(go.Bar(
+                    x=bd.values, y=bd.index, orientation="h",
+                    marker_color=["#c0392b" if k.startswith("Other") else "#2e86de" for k in bd.index],
+                    text=labels_txt, textposition="outside", cliponaxis=False,
+                    hovertext=hover, hoverinfo="text",
+                ))
+                big = max(bd.abs().max(), 1)  # leave room for the outside labels on both sides
+                lo = bd.min() - 0.35 * big if bd.min() < 0 else 0
+                hi = max(0, bd.max()) + 0.3 * big
+                fig.update_layout(title="Points breakdown — pts (count)", height=460,
+                                  xaxis=dict(range=[lo, hi]), margin=dict(r=40))
+                left.plotly_chart(fig, use_container_width=True)
+                if abs(bd.get("Other / unexplained", 0)) > 1:
+                    left.caption("'Other / unexplained' is non-trivial — your scoring weights "
+                                 "probably don't match the source of the UD Pts column.")
 
-# ----------------------------------------------------------------- teams
-with tab_team:
-    top_k = st.slider("Count top K hitters per team", 1, 15, 9)
-    t = view.sort_values("UD Pts", ascending=False).copy()
-    t["Depth"] = t.groupby("Team").cumcount() + 1
-    t = t[t["Depth"] <= top_k]
-    t["Depth rank"] = "Hitter " + t["Depth"].astype(str)
+                pcts = {"UD Pts": p["UD Pts pctile"], "UD Pts/PA": p["UD Pts/PA pctile"]}
+                for stat in ["HR", "R", "RBI", "SB", "BB"]:
+                    if stat in pool.columns:
+                        pcts[f"{stat} / PA"] = pct_rank(pool[stat] / pool["PA"])[p.name]
+                if {"H", "AB"} <= set(pool.columns):
+                    pcts["AVG"] = pct_rank(pool["H"] / pool["AB"])[p.name]
+                if "SO" in pool.columns:  # inverted: fewer strikeouts = higher percentile
+                    pcts["K%"] = pct_rank(-(pool["SO"] / pool["PA"]))[p.name]
+                pcts = {k: v for k, v in pcts.items() if pd.notna(v)}
+                right.plotly_chart(
+                    savant_chart(pcts, f"Percentile vs. {len(pool)} players (≥ {min_pa} PA)"),
+                    use_container_width=True)
 
-    totals = t.groupby("Team")["UD Pts"].sum().sort_values(ascending=False)
-    order = totals.index.tolist()
+                # ---- Baseball Savant percentiles (full width)
+                st.subheader("Baseball Savant percentile rankings")
+                sv = savant_values(p, H_SAVANT_METRICS)
+                if all(pd.isna(v) for v in sv.values()):
+                    st.caption("No Savant data for this player (not a qualified hitter).")
+                st.plotly_chart(savant_chart(sv, "Batting", row_h=46), use_container_width=True)
 
-    fig = px.bar(t, x="Team", y="UD Pts", color="Depth rank", hover_name="Name",
-                 category_orders={"Team": order,
-                                  "Depth rank": [f"Hitter {i}" for i in range(1, top_k + 1)]},
-                 hover_data={"UD Pts": ":.0f", "UD Pts/PA": ":.3f", "Depth rank": False},
-                 title=f"Total projected UD Pts — top {top_k} hitters per team")
-    fig.update_layout(height=520)
-    st.plotly_chart(fig, use_container_width=True)
+                with st.expander("Full projection line"):
+                    drop = ["Label"] + [c for c in p.index if str(c).startswith(SV_PREFIX)]
+                    full = p.drop(drop).astype(object)
+                    for k in full.index:
+                        if str(k).endswith("pctile"):
+                            full[k] = f"{float(full[k]):.1f}"
+                    st.dataframe(full.astype(str).to_frame("Value"), use_container_width=True)
 
-    summary = t.groupby("Team").apply(
-        lambda g: pd.Series({
-            "Total UD Pts": g["UD Pts"].sum(),
-            "Total PA": g["PA"].sum(),
-            "PA-wtd Pts/PA": g["UD Pts"].sum() / g["PA"].sum(),
-            "Hitters": len(g),
-        }), include_groups=False
-    ).sort_values("Total UD Pts", ascending=False)
-    st.dataframe(summary, use_container_width=True,
-                 column_config={"Total UD Pts": st.column_config.NumberColumn(format="%.0f"),
-                                "Total PA": st.column_config.NumberColumn(format="%.0f"),
-                                "PA-wtd Pts/PA": st.column_config.NumberColumn(format="%.3f")})
+    # ----------------------------------------------------------------- compare
+    with tab_cmp:
+        picks = st.multiselect("Pick 2–5 players", sorted(pool["Label"]), max_selections=5, key="h_picks")
+        if len(picks) < 2:
+            st.info("Select at least two players to compare.")
+        else:
+            sel = pool[pool["Label"].isin(picks)]
+            bd = h_breakdown(sel, weights)
+            cn = h_stat_counts(sel, weights)
+            bd["Player"] = sel["Label"]
+            cn["Player"] = sel["Label"]
+            long = bd.melt(id_vars="Player", var_name="Component", value_name="Pts")
+            cl = cn.melt(id_vars="Player", var_name="Component", value_name="Count")
+            long = long.merge(cl, on=["Player", "Component"], how="left")
+            long = long[long.groupby("Component")["Pts"].transform(lambda s: s.abs().max()) > 1e-9]
+            long["Hover"] = long.apply(
+                lambda r: f"{r['Count']:.0f}" if pd.notna(r["Count"]) else f"{r['Pts']:.0f} pts", axis=1)
 
-    team_pick = st.selectbox("Team detail", order, index=None, placeholder="Pick a team…")
-    if team_pick:
-        d = view[view["Team"] == team_pick].sort_values("UD Pts", ascending=False)
-        st.dataframe(d[["Name", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank"]],
-                     hide_index=True, use_container_width=True)
+            fig = px.bar(long, x="Component", y="Pts", color="Player", barmode="group",
+                         title="Points breakdown", custom_data=["Hover"])
+            fig.update_traces(hovertemplate="%{x}: %{customdata[0]}<extra>%{fullData.name}</extra>")
+            st.plotly_chart(fig, use_container_width=True)
+
+            # Radar of per-PA rate percentiles
+            rate_cols = {}
+            for stat in ["HR", "SB", "BB", "R", "RBI", "H", "2B", "3B"]:
+                if stat in pool.columns:
+                    rate_cols[f"{stat}/PA"] = pool[stat] / pool["PA"]
+            if "SO" in pool.columns:
+                rate_cols["K%"] = 1 - pool["SO"] / pool["PA"]
+            rates = pd.DataFrame(rate_cols)
+            rate_pct = rates.apply(pct_rank)
+            rate_pct["UD Pts/PA"] = pool["UD Pts/PA pctile"]
+
+            fig_r = go.Figure()
+            cats = list(rate_pct.columns)
+            for idx, row in sel.iterrows():
+                vals = rate_pct.loc[idx, cats].tolist()
+                fig_r.add_trace(go.Scatterpolar(r=vals + vals[:1], theta=cats + cats[:1],
+                                                fill="toself", name=row["Label"], opacity=0.55))
+            fig_r.update_layout(polar=dict(radialaxis=dict(range=[0, 100])),
+                                title="Per-PA rate percentiles (vs. pool)", height=500)
+            st.plotly_chart(fig_r, use_container_width=True)
+
+            st.subheader("Baseball Savant percentile rankings")
+            sv_cols = st.columns(len(sel))
+            for i, (col, (_, row)) in enumerate(zip(sv_cols, sel.iterrows())):
+                sv = savant_values(row, H_SAVANT_METRICS)
+                col.plotly_chart(
+                    savant_chart(sv, row["Name"], show_labels=(i == 0), row_h=46, marker=28),
+                    use_container_width=True, key=f"h_sv_cmp_{i}")
+                if all(pd.isna(v) for v in sv.values()):
+                    col.caption("No Savant data (not qualified).")
+
+            show = ["Label", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
+            st.dataframe(sel[show].set_index("Label"), use_container_width=True,
+                         column_config={"UD Pts": st.column_config.NumberColumn(format="%.0f"),
+                                        "UD Pts/PA": st.column_config.NumberColumn(format="%.3f")})
+
+    # ----------------------------------------------------------------- teams
+    with tab_team:
+        top_k = st.slider("Count top K hitters per team", 1, 15, 9, key="h_topk")
+        t = view.sort_values("UD Pts", ascending=False).copy()
+        t["Depth"] = t.groupby("Team").cumcount() + 1
+        t = t[t["Depth"] <= top_k]
+        t["Depth rank"] = "Hitter " + t["Depth"].astype(str)
+
+        totals = t.groupby("Team")["UD Pts"].sum().sort_values(ascending=False)
+        order = totals.index.tolist()
+
+        fig = px.bar(t, x="Team", y="UD Pts", color="Depth rank", hover_name="Name",
+                     category_orders={"Team": order,
+                                      "Depth rank": [f"Hitter {i}" for i in range(1, top_k + 1)]},
+                     hover_data={"UD Pts": ":.0f", "UD Pts/PA": ":.3f", "Depth rank": False},
+                     title=f"Total projected UD Pts — top {top_k} hitters per team")
+        fig.update_layout(height=520)
+        st.plotly_chart(fig, use_container_width=True)
+
+        summary = t.groupby("Team").apply(
+            lambda g: pd.Series({
+                "Total UD Pts": g["UD Pts"].sum(),
+                "Total PA": g["PA"].sum(),
+                "PA-wtd Pts/PA": g["UD Pts"].sum() / g["PA"].sum(),
+                "Hitters": len(g),
+            }), include_groups=False
+        ).sort_values("Total UD Pts", ascending=False)
+        st.dataframe(summary, use_container_width=True,
+                     column_config={"Total UD Pts": st.column_config.NumberColumn(format="%.0f"),
+                                    "Total PA": st.column_config.NumberColumn(format="%.0f"),
+                                    "PA-wtd Pts/PA": st.column_config.NumberColumn(format="%.3f")})
+
+        team_pick = st.selectbox("Team detail", order, index=None, placeholder="Pick a team…", key="h_teampick")
+        if team_pick:
+            d = view[view["Team"] == team_pick].sort_values("UD Pts", ascending=False)
+            st.dataframe(d[["Name", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank"]],
+                         hide_index=True, use_container_width=True)
+
+
+# ================================================================= pitchers
+P_DEFAULT_CSV = "Pitcher Projs - OOPSY.csv"  # used if no file is uploaded and this file exists
+
+# Underdog pitcher scoring: 1 pt per out, +3 per K, 5 per QS, 5 per W, -3 per ER.
+# "Outs" is derived from IP (baseball notation: 178.1 = 178 1/3). Weights are also adjustable live in the sidebar.
+# Anything the weights don't explain shows up as "Other / unexplained" so the
+# breakdown always sums to the UD Pts column.
+P_DEFAULT_WEIGHTS = {"Outs": 1.0, "SO": 3.0, "QS": 5.0, "W": 5.0, "ER": -3.0}
+P_LABELS = {"Outs": "Outs", "SO": "Strikeouts", "QS": "Quality starts", "W": "Wins", "ER": "Earned runs"}
+
+# Baseball Savant pitching percentile order, limited to the columns in the CSV.
+# (CSV column name, label shown on chart). Values are already percentiles (0-100) and are
+# plotted as-is. Matching ignores case/spaces/punctuation except "%".
+P_SAVANT_METRICS = [
+    ("xERA", "xERA"),
+    ("xWOBA", "xwOBA"),
+    ("xBA", "xBA"),
+    ("Fastball Velo", "Fastball Velo"),
+    ("Avg Exit Velo", "Avg Exit Velocity"),
+    ("Chase %", "Chase %"),
+    ("Whiff %", "Whiff %"),
+    ("K%", "K %"),
+    ("BB%", "BB %"),
+    ("Hard Hit%", "Hard-Hit %"),
+    (["Barrel %", "Barrell %"], "Barrel %"),  # also matches the common "Barrell" misspelling
+]
+
+# Projection rate stats used for the percentile chart / radar: (column, higher_is_better).
+# Percentiles are oriented so a higher number is always better.
+P_RATE_STATS = [("K/9", True), ("BB/9", False), ("K/BB", True), ("HR/9", False),
+              ("WHIP", False), ("ERA", False), ("FIP", False)]
+
+
+# ----------------------------------------------------------------- data
+@st.cache_data(show_spinner=False)
+def p_load_data(raw: bytes) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python")  # auto-detects comma/tab
+    df.columns = [c.strip() for c in df.columns]
+
+    # Savant percentile columns -> internal names; "n/a", blanks, "85%" etc. -> number or NaN
+    lookup = {_norm(c): c for c in df.columns}
+    for csv_col, label in P_SAVANT_METRICS:
+        names = csv_col if isinstance(csv_col, list) else [csv_col]
+        src = next((lookup[_norm(n)] for n in names if _norm(n) in lookup), None)
+        if src is not None:
+            df = df.rename(columns={src: SV_PREFIX + label})
+            df[SV_PREFIX + label] = pd.to_numeric(
+                df[SV_PREFIX + label].astype(str).str.replace("%", "", regex=False).str.strip(),
+                errors="coerce")
+
+    for c in df.columns:
+        if c not in NON_NUMERIC and not c.startswith(SV_PREFIX):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["Name"]).copy()  # drop blank rows
+    df["Name"] = df["Name"].astype(str).str.strip()
+    df["Team"] = df["Team"].fillna("N/A").astype(str).str.strip()
+    if "UD Pts/G" not in df.columns and {"UD Pts", "G"} <= set(df.columns):
+        df["UD Pts/G"] = df["UD Pts"] / df["G"]
+    # IP is in baseball notation (178.1 = 178 1/3 innings), so convert to outs the same way the
+    # sheet does: 10*IP - 7*INT(IP)  ==  3*whole innings + extra outs
+    df["Outs"] = np.round(10 * df["IP"] - 7 * np.floor(df["IP"] + 1e-9))  # 1 point per out
+    df = df.dropna(subset=["UD Pts", "UD Pts/G", "IP"]).reset_index(drop=True)
+    df["Label"] = df["Name"] + " (" + df["Team"] + ")"  # unique-ish key for lookups
+    return df
+
+
+def p_breakdown(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
+    """Points contributed by each stat, plus an 'Other / unexplained' remainder."""
+    out = pd.DataFrame(index=df.index)
+    for stat, w in weights.items():
+        if stat in df.columns and w != 0:
+            out[P_LABELS[stat]] = df[stat].fillna(0) * w
+    out["Other / unexplained"] = df["UD Pts"] - out.sum(axis=1)
+    return out
+
+
+def p_stat_counts(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
+    """Raw stat totals for each component that has a non-zero weight."""
+    out = pd.DataFrame(index=df.index)
+    for stat, w in weights.items():
+        if stat in df.columns and w != 0:
+            out[P_LABELS[stat]] = df[stat].fillna(0)
+    return out
+
+
+def p_rate_percentiles(pool: pd.DataFrame) -> pd.DataFrame:
+    """Percentile (0-100, higher = better) of each projection rate stat across the pool."""
+    out = pd.DataFrame(index=pool.index)
+    for col, higher_better in P_RATE_STATS:
+        if col in pool.columns:
+            out[col] = pct_rank(pool[col] if higher_better else -pool[col])
+    return out
+
+
+
+
+def pitchers():
+    # ----------------------------------------------------------------- sidebar
+    st.sidebar.title("Pitcher projections")
+    upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="p_upload")
+
+    if upload is not None:
+        raw = upload.getvalue()
+    elif os.path.exists(P_DEFAULT_CSV):
+        with open(P_DEFAULT_CSV, "rb") as f:
+            raw = f.read()
+        st.sidebar.caption(f"Using `{P_DEFAULT_CSV}`")
+    else:
+        st.info("Upload a pitcher projections CSV in the sidebar to get started.")
+        st.stop()
+
+    data = p_load_data(raw)
+    missing = [c for c in ["Name", "Team", "UD Pts", "UD Pts/G", "IP"] if c not in data.columns]
+    if missing:
+        st.error(f"CSV is missing required columns: {missing}")
+        st.stop()
+
+    min_ip = st.sidebar.slider(
+        "Minimum IP", 0, int(data["IP"].max()), int(min(30, data["IP"].max())), step=5, key="p_minip"
+    )
+    all_teams = sorted(data["Team"].unique())
+    teams_sel = st.sidebar.multiselect("Teams (empty = all)", all_teams, key="p_teams")
+
+    with st.sidebar.expander("Scoring weights"):
+        weights = {
+            stat: st.number_input(P_LABELS[stat], value=w, step=0.5, key=f"p_w_{stat}")
+            for stat, w in P_DEFAULT_WEIGHTS.items()
+        }
+
+    # `pool` = everyone above the IP floor (used for percentiles / comparisons)
+    # `view` = pool further narrowed by team filter (used for the leaderboard)
+    pool = data[data["IP"] >= min_ip].copy()
+    pool["UD Pts pctile"] = pct_rank(pool["UD Pts"])
+    pool["UD Pts/G pctile"] = pct_rank(pool["UD Pts/G"])
+    pool["UD Pts rank"] = pool["UD Pts"].rank(ascending=False, method="min").astype(int)
+    pool["UD Pts/G rank"] = pool["UD Pts/G"].rank(ascending=False, method="min").astype(int)
+    view = pool[pool["Team"].isin(teams_sel)] if teams_sel else pool
+    rate_pct = p_rate_percentiles(pool)
+
+    st.caption(f"{len(pool)} pitchers with ≥ {min_ip} IP  ·  {len(view)} after team filter")
+
+    tab_lb, tab_lookup, tab_cmp = st.tabs(["Leaderboard", "Pitcher lookup", "Compare"])
+
+    # ----------------------------------------------------------------- leaderboard
+    with tab_lb:
+        c1, c2 = st.columns([1, 2])
+        metric = c1.radio("Metric", ["UD Pts", "UD Pts/G"], horizontal=True, key="p_metric")
+        n = c2.slider("Top N", 5, min(100, max(5, len(view))), min(25, max(5, len(view))), key="p_topn")
+
+        top = view.sort_values(metric, ascending=False).head(n)
+        fig = px.bar(
+            top, x=metric, y="Label", color="Team", orientation="h",
+            category_orders={"Label": top["Label"].tolist()},
+            hover_data={"IP": ":.0f", "UD Pts": ":.0f", "UD Pts/G": ":.2f", "Label": False},
+        )
+        fig.update_yaxes(title=None)
+        fig.update_layout(height=max(350, 22 * len(top) + 120), legend_title_text="Team")
+        st.plotly_chart(fig, use_container_width=True)
+
+        cols = ["Name", "Team", "IP", "UD Pts", "UD Pts/G", "UD Pts rank", "UD Pts/G rank"]
+        st.dataframe(
+            top[cols].reset_index(drop=True),
+            use_container_width=True, hide_index=True,
+            column_config={
+                "IP": st.column_config.NumberColumn(format="%.0f"),
+                "UD Pts": st.column_config.NumberColumn(format="%.0f"),
+                "UD Pts/G": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+
+    # ----------------------------------------------------------------- lookup
+    with tab_lookup:
+        labels = sorted(pool["Label"])
+        if not labels:
+            st.warning("No pitchers match the current IP filter.")
+        else:
+            pick = st.selectbox("Search pitcher (type to filter)", labels, index=None, key="p_pick",
+                                placeholder="Start typing a name…")
+            if pick:
+                p = pool[pool["Label"] == pick].iloc[0]
+                m = st.columns(5)
+                m[0].metric("UD Pts", f"{p['UD Pts']:.0f}", f"#{p['UD Pts rank']} of {len(pool)}", delta_color="off")
+                m[1].metric("UD Pts/G", f"{p['UD Pts/G']:.2f}", f"#{p['UD Pts/G rank']} of {len(pool)}", delta_color="off")
+                m[2].metric("IP", f"{p['IP']:.0f}")
+                m[3].metric("Starts", f"{p['GS']:.0f}" if "GS" in p and pd.notna(p["GS"]) else "–")
+                m[4].metric("Team", p["Team"])
+
+                left, right = st.columns(2)
+
+                sel_row = pool[pool["Label"] == pick]
+                bd = p_breakdown(sel_row, weights).iloc[0]
+                cn = p_stat_counts(sel_row, weights).iloc[0]
+                bd = bd[bd.abs() > 1e-9].sort_values()
+                hover = [f"{k}: {cn[k]:.0f}" if k in cn.index else f"{k}: {bd[k]:.0f} pts"
+                         for k in bd.index]
+                labels_txt = [f"{bd[k]:.0f} ({cn[k]:.0f})" if k in cn.index else f"{bd[k]:.0f}"
+                              for k in bd.index]
+                fig = go.Figure(go.Bar(
+                    x=bd.values, y=bd.index, orientation="h",
+                    marker_color=["#c0392b" if k.startswith("Other") else "#2e86de" for k in bd.index],
+                    text=labels_txt, textposition="outside", cliponaxis=False,
+                    hovertext=hover, hoverinfo="text",
+                ))
+                big = max(bd.abs().max(), 1)  # leave room for the outside labels on both sides
+                lo = bd.min() - 0.35 * big if bd.min() < 0 else 0
+                hi = max(0, bd.max()) + 0.3 * big
+                fig.update_layout(title="Points breakdown — pts (count)", height=360,
+                                  xaxis=dict(range=[lo, hi]), margin=dict(r=40))
+                left.plotly_chart(fig, use_container_width=True)
+                if abs(bd.get("Other / unexplained", 0)) > 1:
+                    left.caption("'Other / unexplained' is non-trivial — your scoring weights "
+                                 "probably don't match the source of the UD Pts column.")
+
+                pcts = {"UD Pts": p["UD Pts pctile"], "UD Pts/G": p["UD Pts/G pctile"]}
+                for col in rate_pct.columns:
+                    pcts[col] = rate_pct.loc[p.name, col]
+                pcts = {k: v for k, v in pcts.items() if pd.notna(v)}
+                right.plotly_chart(
+                    savant_chart(pcts, f"Percentile vs. {len(pool)} pitchers (≥ {min_ip} IP)",
+                                 row_h=46),
+                    use_container_width=True)
+
+                # ---- Baseball Savant percentiles (full width)
+                st.subheader("Baseball Savant percentile rankings")
+                sv = savant_values(p, P_SAVANT_METRICS)
+                if all(pd.isna(v) for v in sv.values()):
+                    st.caption("No Savant data for this pitcher (not a qualified pitcher).")
+                st.plotly_chart(savant_chart(sv, "Pitching", row_h=46), use_container_width=True)
+
+                with st.expander("Full projection line"):
+                    drop = ["Label", "G"] + [c for c in p.index if str(c).startswith(SV_PREFIX)]
+                    full = p.drop([c for c in drop if c in p.index]).rename({"GS": "Starts"}).astype(object)
+                    for k in full.index:
+                        if str(k).endswith("pctile"):
+                            full[k] = f"{float(full[k]):.1f}"
+                    st.dataframe(full.astype(str).to_frame("Value"), use_container_width=True)
+
+    # ----------------------------------------------------------------- compare
+    with tab_cmp:
+        picks = st.multiselect("Pick 2–5 pitchers", sorted(pool["Label"]), max_selections=5, key="p_picks")
+        if len(picks) < 2:
+            st.info("Select at least two pitchers to compare.")
+        else:
+            sel = pool[pool["Label"].isin(picks)]
+            bd = p_breakdown(sel, weights)
+            cn = p_stat_counts(sel, weights)
+            bd["Player"] = sel["Label"]
+            cn["Player"] = sel["Label"]
+            long = bd.melt(id_vars="Player", var_name="Component", value_name="Pts")
+            cl = cn.melt(id_vars="Player", var_name="Component", value_name="Count")
+            long = long.merge(cl, on=["Player", "Component"], how="left")
+            long = long[long.groupby("Component")["Pts"].transform(lambda s: s.abs().max()) > 1e-9]
+            long["Hover"] = long.apply(
+                lambda r: f"{r['Count']:.0f}" if pd.notna(r["Count"]) else f"{r['Pts']:.0f} pts", axis=1)
+
+            fig = px.bar(long, x="Component", y="Pts", color="Player", barmode="group",
+                         title="Points breakdown", custom_data=["Hover"])
+            fig.update_traces(hovertemplate="%{x}: %{customdata[0]}<extra>%{fullData.name}</extra>")
+            st.plotly_chart(fig, use_container_width=True)
+
+            # Radar of rate-stat percentiles
+            radar = rate_pct.copy()
+            radar["UD Pts/G"] = pool["UD Pts/G pctile"]
+            cats = list(radar.columns)
+            fig_r = go.Figure()
+            for idx, row in sel.iterrows():
+                vals = radar.loc[idx, cats].tolist()
+                fig_r.add_trace(go.Scatterpolar(r=vals + vals[:1], theta=cats + cats[:1],
+                                                fill="toself", name=row["Label"], opacity=0.55))
+            fig_r.update_layout(polar=dict(radialaxis=dict(range=[0, 100])),
+                                title="Rate percentiles (vs. pool)", height=500)
+            st.plotly_chart(fig_r, use_container_width=True)
+
+            st.subheader("Baseball Savant percentile rankings")
+            sv_cols = st.columns(len(sel))
+            for i, (col, (_, row)) in enumerate(zip(sv_cols, sel.iterrows())):
+                sv = savant_values(row, P_SAVANT_METRICS)
+                col.plotly_chart(
+                    savant_chart(sv, row["Name"], show_labels=(i == 0), row_h=46, marker=28),
+                    use_container_width=True, key=f"p_sv_cmp_{i}")
+                if all(pd.isna(v) for v in sv.values()):
+                    col.caption("No Savant data (not qualified).")
+
+            show = ["Label", "IP", "UD Pts", "UD Pts/G", "UD Pts rank", "UD Pts/G rank"]
+            st.dataframe(sel[show].set_index("Label"), use_container_width=True,
+                         column_config={"IP": st.column_config.NumberColumn(format="%.0f"),
+                                        "UD Pts": st.column_config.NumberColumn(format="%.0f"),
+                                        "UD Pts/G": st.column_config.NumberColumn(format="%.2f")})
+
+
+# ================================================================= main
+st.title("UD Projections Explorer")
+mode = st.radio("Player type", ["Batters", "Pitchers"], horizontal=True,
+                key="mode", label_visibility="collapsed")
+if mode.endswith("Batters"):
+    batters()
+else:
+    pitchers()
