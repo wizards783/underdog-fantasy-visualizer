@@ -712,9 +712,12 @@ def pitchers():
 
 # ================================================================= main
 st.title("UD Projections Explorer")
-mode = st.radio("Player type", ["Batters", "Pitchers"], horizontal=True,
+mode = st.radio("Player type", ["Batters", "Pitchers", "Analysis"], horizontal=True,
                 key="mode", label_visibility="collapsed")
 if mode.endswith("Batters"):
     batters()
-else:
+elif mode.endswith("Pitchers"):
     pitchers()
+else:
+    from analysis_tab import analysis  # lazy: needs mlb_data.py next to app.py
+    analysis(H_DEFAULT_WEIGHTS, P_DEFAULT_WEIGHTS)
