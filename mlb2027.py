@@ -124,6 +124,7 @@ H_SAVANT_METRICS = [
     ("Whiff %", "Whiff %"),
     ("K%", "K %"),
     ("BB%", "BB %"),
+    ("Pull Air Rate", "Pull Air Rate"),  # percentile (0-100) of Savant's pull_air_rate
 ]
 
 
@@ -156,6 +157,86 @@ def h_load_data(raw: bytes) -> pd.DataFrame:
     return df
 
 
+# ----------------------------------------------------------------- pull air rate (auto-filled from Savant)
+def _match_key(name: str) -> str:
+    """Accent-, punctuation- and suffix-insensitive key for matching CSV names to Savant names."""
+    import unicodedata
+    n = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode().lower()
+    n = re.sub(r"\b(jr|sr|ii|iii|iv)\b\.?", "", n)
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+@st.cache_data(show_spinner=False, ttl=6 * 3600)
+def h_pull_air_table(year: int):
+    """(table, error). Savant batted-ball leaderboard -> Pull Air percentile by player. Needs mlb_data.py."""
+    try:
+        import mlb_data as md
+        return md.fetch_pull_air(year), None
+    except Exception as e:  # network, missing module, unexpected columns
+        return None, f"{type(e).__name__}: {e}"
+
+
+def h_fill_pull_air(data: pd.DataFrame, table: pd.DataFrame) -> pd.DataFrame:
+    """Fill 'sv::Pull Air Rate' by name when the CSV has no values for it. Returns a copy."""
+    col = SV_PREFIX + "Pull Air Rate"
+    if col in data.columns and data[col].notna().any():
+        return data
+    vals = dict(zip(table["name"].map(_match_key), table[SV_PREFIX + "Pull Air %"]))
+    out = data.copy()
+    out[col] = out["Name"].map(lambda n: vals.get(_match_key(n), np.nan))
+    return out
+
+
+# ----------------------------------------------------------------- FanGraphs OOPSY JSON files as the projection source
+H_SRC_FG, H_SRC_CSV = "FanGraphs OOPSY (JSON)", "My CSV"
+H_FG_JSON = "projections_hitters.json"   # saved from the link below; nothing is downloaded by the app
+P_FG_JSON = "projections_pitchers.json"
+H_FG_LINK = "https://www.fangraphs.com/api/projections?type=oopsy&stats=bat&pos=all&team=0&players=0&lg=all"
+P_FG_LINK = "https://www.fangraphs.com/api/projections?type=oopsy&stats=pit&pos=&team=0&players=0&lg=all"
+
+
+def _fg_json_help(label, link, filename):
+    st.sidebar.markdown(f"Get the file: [{label} JSON]({link}). Open it, save the page as `{filename}` "
+                        "next to `app.py`, or upload it below.")
+
+
+@st.cache_data(show_spinner="Reading FanGraphs OOPSY hitters...", ttl=6 * 3600)
+def h_fg_csv(top_n: int, rank_by: str, sv_year: int, json_bytes: bytes, src_label: str):
+    """(csv bytes, note). Raises on failure so errors are never cached. Savant percentiles are best effort."""
+    import fg_data
+    tbl = fg_data.hitter_table(fg_data.parse_json_bytes(json_bytes, "hitters"), H_DEFAULT_WEIGHTS, top_n, rank_by)
+    note = f"FanGraphs OOPSY hitters ({src_label}): top {len(tbl)} by {tbl.attrs.get('ranked_by')}"
+    try:
+        import mlb_data
+        sv = mlb_data.fetch_savant(sv_year, "batter")
+        pairs = [(c, l) for c, l in H_SAVANT_METRICS if l != "Pull Air Rate"]
+        tbl = fg_data.add_savant(tbl, sv, pairs, _match_key)
+        note += f"; Savant {sv_year} percentiles"
+    except Exception as e:
+        tbl = tbl.drop(columns=["mlbam"])
+        note += f"; Savant percentiles unavailable ({type(e).__name__})"
+    return tbl.to_csv(index=False).encode(), note
+
+
+def _fg_bytes(upload_key, path):
+    """Uploaded JSON (kept in session) first, then the file next to app.py."""
+    up = st.session_state.get(upload_key)
+    if up:
+        return up, "uploaded JSON"
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            return f.read(), path
+    raise FileNotFoundError(f"{path} not found next to app.py and nothing uploaded")
+
+
+def h_fg_current():
+    """Bytes + note for the FanGraphs hitter source using the sidebar settings (defaults if widgets are not drawn)."""
+    from mlb_data import latest_completed_season
+    raw, label = _fg_bytes("h_fgjson_bytes", H_FG_JSON)
+    return h_fg_csv(int(st.session_state.get("h_fgn", 250)), st.session_state.get("h_fgrank", "FanGraphs WAR"),
+                    latest_completed_season(), raw, label)
+
+
 def h_breakdown(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
     """Points contributed by each stat, plus an 'Other / unexplained' remainder."""
     out = pd.DataFrame(index=df.index)
@@ -180,19 +261,51 @@ def h_stat_counts(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
 def batters():
     # ----------------------------------------------------------------- sidebar
     st.sidebar.title("Projections")
-    upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="h_upload")
-
-    if upload is not None:
-        raw = upload.getvalue()
-    elif os.path.exists(H_DEFAULT_CSV):
-        with open(H_DEFAULT_CSV, "rb") as f:
-            raw = f.read()
-        st.sidebar.caption(f"Using `{H_DEFAULT_CSV}`")
-    else:
-        st.info("Upload a projections CSV in the sidebar to get started.")
-        st.stop()
+    src = st.sidebar.radio("Projection source", [H_SRC_FG, H_SRC_CSV], key="h_source")
+    raw = None
+    if src == H_SRC_FG:
+        st.session_state.setdefault("h_fgn", 250)
+        st.sidebar.number_input("Top N hitters", 50, 600, step=10, key="h_fgn")
+        st.sidebar.radio("Rank by", ["FanGraphs WAR", "UD Pts"], horizontal=True, key="h_fgrank")
+        fgj = st.sidebar.file_uploader("Or upload projections_hitters.json", type=["json"], key="h_fgjson")
+        if fgj is not None:
+            st.session_state["h_fgjson_bytes"] = fgj.getvalue()
+        else:
+            st.session_state.pop("h_fgjson_bytes", None)
+        try:
+            raw, note = h_fg_current()
+            st.sidebar.caption(note)
+        except Exception as e:
+            st.sidebar.warning(f"Could not use the FanGraphs file ({type(e).__name__}: {e}). Using your CSV instead.")
+            _fg_json_help("FanGraphs OOPSY hitters", H_FG_LINK, H_FG_JSON)
+        else:
+            _fg_json_help("FanGraphs OOPSY hitters", H_FG_LINK, H_FG_JSON)
+    if raw is None:
+        upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="h_upload")
+        if upload is not None:
+            raw = upload.getvalue()
+        elif os.path.exists(H_DEFAULT_CSV):
+            with open(H_DEFAULT_CSV, "rb") as f:
+                raw = f.read()
+            st.sidebar.caption(f"Using `{H_DEFAULT_CSV}`")
+        else:
+            st.info("Upload a projections CSV in the sidebar to get started.")
+            st.stop()
 
     data = h_load_data(raw)
+    if not (SV_PREFIX + "Pull Air Rate" in data.columns and data[SV_PREFIX + "Pull Air Rate"].notna().any()):
+        try:
+            from mlb_data import latest_completed_season
+            pa_year = latest_completed_season()
+        except Exception:
+            pa_year = None
+        if pa_year:
+            pa_tbl, pa_err = h_pull_air_table(pa_year)
+            if pa_tbl is not None:
+                data = h_fill_pull_air(data, pa_tbl)
+                st.sidebar.caption(f"Pull Air Rate: Savant {pa_year} (percentile, from Savant)")
+            else:
+                st.sidebar.caption(f"Pull Air Rate unavailable: {pa_err}")
     missing = [c for c in ["Name", "Team", "UD Pts", "UD Pts/PA", "PA"] if c not in data.columns]
     if missing:
         st.error(f"CSV is missing required columns: {missing}")
@@ -384,7 +497,7 @@ def batters():
     # ----------------------------------------------------------------- teams
     with tab_team:
         top_k = st.slider("Count top K hitters per team", 1, 15, 9, key="h_topk")
-        t = view.sort_values("UD Pts", ascending=False).copy()
+        t = view[view["Team"] != "N/A"].sort_values("UD Pts", ascending=False).copy()  # no bar for team N/A
         t["Depth"] = t.groupby("Team").cumcount() + 1
         t = t[t["Depth"] <= top_k]
         t["Depth rank"] = "Hitter " + t["Depth"].astype(str)
@@ -486,6 +599,33 @@ def p_load_data(raw: bytes) -> pd.DataFrame:
     return df
 
 
+@st.cache_data(show_spinner="Reading FanGraphs OOPSY pitchers...", ttl=6 * 3600)
+def p_fg_csv(top_n: int, rank_by: str, sv_year: int, json_bytes: bytes, src_label: str):
+    """(csv bytes, note) for pitchers. Raises on failure so errors are never cached."""
+    import fg_data
+    tbl = fg_data.pitcher_table(fg_data.parse_json_bytes(json_bytes, "pitchers"), P_DEFAULT_WEIGHTS, top_n, rank_by)
+    note = f"FanGraphs OOPSY pitchers ({src_label}): top {len(tbl)} by {tbl.attrs.get('ranked_by')}"
+    if tbl.attrs.get("no_qs"):
+        note += "; no QS column in the file, so QS points are not included"
+    try:
+        import mlb_data
+        sv = mlb_data.fetch_savant(sv_year, "pitcher")
+        pairs = [((c[0] if isinstance(c, list) else c), l) for c, l in P_SAVANT_METRICS]
+        tbl = fg_data.add_savant(tbl, sv, pairs, _match_key)
+        note += f"; Savant {sv_year} percentiles"
+    except Exception as e:
+        tbl = tbl.drop(columns=["mlbam"])
+        note += f"; Savant percentiles unavailable ({type(e).__name__})"
+    return tbl.to_csv(index=False).encode(), note
+
+
+def p_fg_current():
+    from mlb_data import latest_completed_season
+    raw, label = _fg_bytes("p_fgjson_bytes", P_FG_JSON)
+    return p_fg_csv(int(st.session_state.get("p_fgn", 200)), st.session_state.get("p_fgrank", "FanGraphs WAR"),
+                    latest_completed_season(), raw, label)
+
+
 def p_breakdown(df: pd.DataFrame, weights: dict) -> pd.DataFrame:
     """Points contributed by each stat, plus an 'Other / unexplained' remainder."""
     out = pd.DataFrame(index=df.index)
@@ -519,17 +659,34 @@ def p_rate_percentiles(pool: pd.DataFrame) -> pd.DataFrame:
 def pitchers():
     # ----------------------------------------------------------------- sidebar
     st.sidebar.title("Pitcher projections")
-    upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="p_upload")
-
-    if upload is not None:
-        raw = upload.getvalue()
-    elif os.path.exists(P_DEFAULT_CSV):
-        with open(P_DEFAULT_CSV, "rb") as f:
-            raw = f.read()
-        st.sidebar.caption(f"Using `{P_DEFAULT_CSV}`")
-    else:
-        st.info("Upload a pitcher projections CSV in the sidebar to get started.")
-        st.stop()
+    src = st.sidebar.radio("Projection source", [H_SRC_FG, H_SRC_CSV], key="p_source")
+    raw = None
+    if src == H_SRC_FG:
+        st.session_state.setdefault("p_fgn", 200)
+        st.sidebar.number_input("Top N pitchers", 50, 600, step=10, key="p_fgn")
+        st.sidebar.radio("Rank by", ["FanGraphs WAR", "UD Pts"], horizontal=True, key="p_fgrank")
+        fgj = st.sidebar.file_uploader("Or upload projections_pitchers.json", type=["json"], key="p_fgjson")
+        if fgj is not None:
+            st.session_state["p_fgjson_bytes"] = fgj.getvalue()
+        else:
+            st.session_state.pop("p_fgjson_bytes", None)
+        try:
+            raw, note = p_fg_current()
+            st.sidebar.caption(note)
+        except Exception as e:
+            st.sidebar.warning(f"Could not use the FanGraphs file ({type(e).__name__}: {e}). Using your CSV instead.")
+        _fg_json_help("FanGraphs OOPSY pitchers", P_FG_LINK, P_FG_JSON)
+    if raw is None:
+        upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="p_upload")
+        if upload is not None:
+            raw = upload.getvalue()
+        elif os.path.exists(P_DEFAULT_CSV):
+            with open(P_DEFAULT_CSV, "rb") as f:
+                raw = f.read()
+            st.sidebar.caption(f"Using `{P_DEFAULT_CSV}`")
+        else:
+            st.info("Upload a pitcher projections CSV in the sidebar to get started.")
+            st.stop()
 
     data = p_load_data(raw)
     missing = [c for c in ["Name", "Team", "UD Pts", "UD Pts/G", "IP"] if c not in data.columns]
@@ -712,6 +869,9 @@ def pitchers():
 
 # ================================================================= main
 st.title("UD Projections Explorer")
+for _k in ("h_source", "h_fgn", "h_fgrank", "p_source", "p_fgn", "p_fgrank"):  # keep batter source settings while on other pages
+    if _k in st.session_state:
+        st.session_state[_k] = st.session_state[_k]
 mode = st.radio("Player type", ["Batters", "Pitchers", "Analysis"], horizontal=True,
                 key="mode", label_visibility="collapsed")
 if mode.endswith("Batters"):
@@ -720,4 +880,27 @@ elif mode.endswith("Pitchers"):
     pitchers()
 else:
     from analysis_tab import analysis  # lazy: needs mlb_data.py next to app.py
-    analysis(H_DEFAULT_WEIGHTS, P_DEFAULT_WEIGHTS)
+
+    def get_proj(kind):
+        """Projections for the Analysis tab: an upload still in session, else the default CSV."""
+        if kind == "Hitters" and st.session_state.get("h_source", H_SRC_FG) == H_SRC_FG:
+            try:
+                return h_load_data(h_fg_current()[0])
+            except Exception:
+                pass  # fall through to the CSV
+        if kind == "Pitchers" and st.session_state.get("p_source", H_SRC_FG) == H_SRC_FG:
+            try:
+                return p_load_data(p_fg_current()[0])
+            except Exception:
+                pass
+        up = st.session_state.get("h_upload" if kind == "Hitters" else "p_upload")
+        path = H_DEFAULT_CSV if kind == "Hitters" else P_DEFAULT_CSV
+        loader = h_load_data if kind == "Hitters" else p_load_data
+        if up is not None:
+            return loader(up.getvalue())
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                return loader(f.read())
+        return None
+
+    analysis(H_DEFAULT_WEIGHTS, P_DEFAULT_WEIGHTS, get_proj, _match_key)

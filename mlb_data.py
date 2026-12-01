@@ -133,6 +133,61 @@ def fetch_savant(year, kind, force=False):
     return clean_savant(raw, year)
 
 
+# ----------------------------------------------------------------- pull air % (Savant batted-ball profile)
+BATTED_URL = "https://baseballsavant.mlb.com/leaderboard/batted-ball?type={kind}&year={year}&min=1&csv=true"
+PULL_AIR_LABEL = "Pull Air %"
+
+
+def parse_pull_air(df, year, min_bbe=50):
+    """Batted-ball leaderboard -> mlbam, year, name, 'sv::Pull Air %' (percentile rank 0-100 within the year).
+    Real header: id, name, year, bbe, gb_rate, air_rate, ..., pull_air_rate (exact match preferred; any
+    column mentioning both 'pull' and 'air' is the fallback)."""
+    cols = {c.lower().strip(): c for c in df.columns}
+    id_col = next((cols[k] for k in ("id", "player_id", "batter", "mlbam", "playerid") if k in cols), None)
+    if id_col is None:
+        raise DataError(f"Batted-ball CSV has no player id column (columns: {list(df.columns)[:20]})")
+    pa_col = cols.get("pull_air_rate") or next((c for k, c in cols.items() if "pull" in k and "air" in k), None)
+    if pa_col is None:
+        raise DataError(f"Batted-ball CSV has no pull-air column (columns: {list(df.columns)[:30]})")
+    name_col = next((cols[k] for k in ("name", "player_name", "last_name, first_name") if k in cols), None)
+    out = pd.DataFrame({"mlbam": pd.to_numeric(df[id_col], errors="coerce"),
+                        "year": year, "raw": pd.to_numeric(df[pa_col].astype(str).str.rstrip("%"), errors="coerce")})
+    out["name"] = df[name_col].map(_flip_name) if name_col else ""
+    bbe_col = next((cols[k] for k in ("bbe", "bip", "batted_ball_events") if k in cols), None)
+    if bbe_col is not None:
+        out["bbe"] = pd.to_numeric(df[bbe_col], errors="coerce")
+        out.loc[out["bbe"] < min_bbe, "raw"] = np.nan          # too few balls in play to rank fairly
+    out = out.dropna(subset=["mlbam"])
+    out["mlbam"] = out["mlbam"].astype(int)
+    out[SV + PULL_AIR_LABEL] = out["raw"].rank(pct=True) * 100  # higher = more pulled air balls
+    return out[["mlbam", "year", "name", SV + PULL_AIR_LABEL]].dropna(subset=[SV + PULL_AIR_LABEL]).reset_index(drop=True)
+
+
+def fetch_pull_air(year, kind="batter", force=False):
+    p = _path(f"battedball_{kind}_{year}.csv")
+    if not force and _fresh(p, year):
+        raw = pd.read_csv(p)
+    else:
+        r = _get(BATTED_URL.format(kind=kind, year=year))
+        raw = pd.read_csv(io.StringIO(r.content.decode("utf-8-sig")))
+        parse_pull_air(raw, year)       # validate columns before caching
+        raw.to_csv(p, index=False)
+    return parse_pull_air(raw, year)
+
+
+def merge_savant(a, b):
+    """Combine two per-year Savant frames on (mlbam, year); players in either frame are kept."""
+    if a is None or a.empty:
+        return b
+    if b is None or b.empty:
+        return a
+    m = a.merge(b.drop(columns=["name"]), on=["mlbam", "year"], how="outer")
+    nm = b.set_index(["mlbam", "year"])["name"]
+    miss = m["name"].isna() | (m["name"] == "")
+    m.loc[miss, "name"] = [nm.get((i, y), "") for i, y in zip(m.loc[miss, "mlbam"], m.loc[miss, "year"])]
+    return m
+
+
 # ----------------------------------------------------------------- roster
 def fetch_roster(year, force=False):
     p = _path(f"roster_{year}.csv")
@@ -283,6 +338,15 @@ def load_all(years, force=False, progress=None, workers=4):
                 bucket.append(fetch_savant(y, kind, force))
             except DataError as e:  # Savant is optional; the game-log analysis still works
                 warnings.append(f"Savant {kind} {y}: {e}")
+            if kind == "batter":
+                try:
+                    pa_df = fetch_pull_air(y, "batter", force)
+                    if bucket and (bucket[-1]["year"] == y).any():
+                        bucket[-1] = merge_savant(bucket[-1], pa_df)   # same season: add the column
+                    else:
+                        bucket.append(pa_df)
+                except DataError as e:
+                    warnings.append(f"Pull Air % {y}: {e}")
             step[0] += 1
     tick("done")
     pl = pd.concat(players, ignore_index=True).drop_duplicates("mlbam", keep="last")[["mlbam", "name", "pos"]]
@@ -408,3 +472,114 @@ def year_over_year(df, col, min_n=30):
     if len(m) < min_n:
         return None, len(m)
     return float(m[col].corr(m[col + "_prev"])), len(m)
+
+
+
+# ----------------------------------------------------------------- expected-points model (ridge, numpy only)
+ALPHAS = [1e-4, 1e-3, 1e-2, 3e-2, 0.1, 0.3, 1.0, 3.0]
+
+
+def _fit_ridge(X, y, w, alpha):
+    """Weighted ridge on standardized features. `alpha` is per observation (penalty = alpha * n)."""
+    w = w / w.mean()
+    mu = np.average(X, axis=0, weights=w)
+    sd = np.sqrt(np.average((X - mu) ** 2, axis=0, weights=w))
+    sd[sd == 0] = 1.0
+    Z = (X - mu) / sd
+    ybar = np.average(y, weights=w)
+    sw = np.sqrt(w)
+    A = (Z * sw[:, None]).T @ (Z * sw[:, None]) + alpha * len(y) * np.eye(Z.shape[1])
+    b = (Z * sw[:, None]).T @ ((y - ybar) * sw)
+    beta = np.linalg.lstsq(A, b, rcond=None)[0]
+    return {"mu": mu, "sd": sd, "ybar": ybar, "beta": beta}
+
+
+def _predict_ridge(m, X):
+    return ((X - m["mu"]) / m["sd"]) @ m["beta"] + m["ybar"]
+
+
+def _group_folds(groups, k, seed):
+    ug = np.unique(groups)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(ug)
+    fold_of = {g: i % k for i, g in enumerate(ug)}
+    return np.array([fold_of[g] for g in groups])
+
+
+def _wrmse(y, p, w):
+    return float(np.sqrt(np.average((y - p) ** 2, weights=w)))
+
+
+def _best_alpha(X, y, w, groups, k, seed, alphas=ALPHAS):
+    """Pick alpha by grouped CV (all seasons of a player stay in the same fold)."""
+    folds = _group_folds(groups, k, seed)
+    errs = []
+    for a in alphas:
+        oof = np.zeros(len(y))
+        for f in range(k):
+            tr, te = folds != f, folds == f
+            oof[te] = _predict_ridge(_fit_ridge(X[tr], y[tr], w[tr], a), X[te])
+        errs.append(_wrmse(y, oof, w))
+    return alphas[int(np.argmin(errs))]
+
+
+def fit_expected_model(df, target, feats, weight_col=None, k=5, seed=0):
+    """Ridge model: target ~ Savant percentiles. Out-of-fold predictions are produced with nested CV
+    (alpha chosen inside each training split, folds grouped by player) so residuals are honest.
+    Returns dict(model, alpha, metrics, oof, coef, n, feats)."""
+    d = df.copy()
+    # complete cases only: a player missing any chosen metric is left out (nothing is imputed)
+    ok = d[target].replace([np.inf, -np.inf], np.nan).notna() & d[feats].notna().all(axis=1)
+    sub = d[ok]
+    if len(sub) < max(60, 6 * len(feats)) or sub["mlbam"].nunique() < 30:
+        raise DataError(f"Only {len(sub)} player-seasons have all {len(feats)} selected metrics - load more seasons, pick fewer metrics or raise the coverage slider")
+    X = sub[feats].to_numpy(float)
+    y = sub[target].to_numpy(float)
+    w = np.ones(len(y)) if not weight_col else sub[weight_col].clip(lower=1).to_numpy(float)
+    w = np.minimum(w, np.quantile(w, 0.95))                # cap so a few huge samples don't dominate
+    g = sub["mlbam"].to_numpy()
+
+    outer = _group_folds(g, k, seed + 1)
+    ridge, ols, base = np.zeros(len(y)), np.zeros(len(y)), np.zeros(len(y))
+    for f in range(k):
+        tr, te = outer != f, outer == f
+        a = _best_alpha(X[tr], y[tr], w[tr], g[tr], max(3, k - 1), seed)
+        ridge[te] = _predict_ridge(_fit_ridge(X[tr], y[tr], w[tr], a), X[te])
+        ols[te] = _predict_ridge(_fit_ridge(X[tr], y[tr], w[tr], 1e-8), X[te])
+        base[te] = np.average(y[tr], weights=w[tr])
+
+    sst = float(np.average((y - np.average(y, weights=w)) ** 2, weights=w))
+    alpha = _best_alpha(X, y, w, g, k, seed)
+    final = _fit_ridge(X, y, w, alpha)
+    insample = _predict_ridge(final, X)
+    metrics = pd.DataFrame([
+        {"Model": "League average only", "CV RMSE": _wrmse(y, base, w), "CV R2": 1 - _wrmse(y, base, w) ** 2 / sst},
+        {"Model": "Plain regression (no shrinkage)", "CV RMSE": _wrmse(y, ols, w), "CV R2": 1 - _wrmse(y, ols, w) ** 2 / sst},
+        {"Model": f"Ridge (alpha {alpha:g})", "CV RMSE": _wrmse(y, ridge, w), "CV R2": 1 - _wrmse(y, ridge, w) ** 2 / sst},
+    ])
+    oof = pd.Series(np.nan, index=d.index)
+    oof.loc[sub.index] = ridge
+    return {"model": final, "alpha": alpha, "metrics": metrics, "oof": oof, "feats": feats, "n": len(y),
+            "coef": pd.Series(final["beta"], index=feats).sort_values(),
+            "insample_r2": 1 - _wrmse(y, insample, w) ** 2 / sst}
+
+
+def predict_expected(fit, df):
+    """Expected value per row; NaN for any row missing a model metric (nothing is imputed)."""
+    X = df[fit["feats"]].astype(float).to_numpy()
+    complete = ~np.isnan(X).any(axis=1)
+    out = np.full(len(df), np.nan)
+    if complete.any():
+        out[complete] = _predict_ridge(fit["model"], X[complete])
+    return out
+
+
+def underperformers(season, fit, target, vol_col):
+    """Season rows with out-of-fold expectation, residual, z-score and points lost vs expectation."""
+    d = season.copy()
+    d["expected"] = fit["oof"]
+    d["resid"] = d[target] - d["expected"]
+    sd = d["resid"].std()
+    d["z"] = d["resid"] / sd if sd else np.nan
+    d["pts_vs_exp"] = d["resid"] * d[vol_col]
+    return d.dropna(subset=["resid"])
