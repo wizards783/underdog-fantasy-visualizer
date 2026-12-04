@@ -229,11 +229,67 @@ def _fg_bytes(upload_key, path):
     raise FileNotFoundError(f"{path} not found next to app.py and nothing uploaded")
 
 
-def h_fg_current():
+UD_RANK_CSV = "underdog_rankings.csv"  # Underdog rankings export (ADP + position), next to app.py
+
+
+def _stash_upload(box, label, wkey, skey, types):
+    """File uploader whose bytes survive switching pages (widget state does not). Returns bytes or None.
+    A 'Remove' button swaps the uploader's key so the old file is really cleared."""
+    n = st.session_state.get(skey + "_n", 0)
+    up = box.file_uploader(label, type=types, key=f"{wkey}_{n}")
+    if up is not None:
+        st.session_state[skey], st.session_state[skey + "_name"] = up.getvalue(), up.name
+    if st.session_state.get(skey):
+        box.caption(f"Using uploaded file: {st.session_state.get(skey + '_name', '')}")
+        if box.button("Remove uploaded file", key=f"{wkey}_rm"):
+            st.session_state.pop(skey, None)
+            st.session_state[skey + "_n"] = n + 1
+            st.rerun()
+    return st.session_state.get(skey)
+
+
+@st.cache_data(show_spinner=False)
+def ud_rankings(raw: bytes):
+    import adp_data
+    return adp_data.load_rankings(raw)
+
+
+def ud_rankings_current():
+    """Rankings frame from an uploaded CSV or underdog_rankings.csv; None if neither exists or it is unreadable."""
+    raw = st.session_state.get("ud_rank_bytes")
+    if raw is None and os.path.exists(UD_RANK_CSV):
+        with open(UD_RANK_CSV, "rb") as f:
+            raw = f.read()
+    if raw is None:
+        return None
+    try:
+        return ud_rankings(raw)
+    except Exception as e:
+        st.sidebar.warning(f"Underdog rankings file unusable ({type(e).__name__}: {e})")
+        return None
+
+
+def ud_rankings_sidebar():
+    with st.sidebar.expander("Underdog ADP file"):
+        _stash_upload(st, "Rankings CSV (ADP and position)", "ud_rankfile", "ud_rank_bytes", ["csv"])
+    r = ud_rankings_current()
+    if r is None:
+        st.sidebar.caption(f"No ADP file: add `{UD_RANK_CSV}` next to app.py or upload one above.")
+    return r
+
+
+@st.cache_data(show_spinner=False)
+def adp_attach(proj: pd.DataFrame, ranks: pd.DataFrame, kind: str) -> pd.DataFrame:
+    """Add ADP (240 when none), Pos and match type; accents, Jr./Sr. and punctuation are ignored in names."""
+    import adp_data
+    return adp_data.attach_adp(proj, ranks, kind, _match_key)
+
+
+def h_fg_current(top_n=None):
     """Bytes + note for the FanGraphs hitter source using the sidebar settings (defaults if widgets are not drawn)."""
     from mlb_data import latest_completed_season
     raw, label = _fg_bytes("h_fgjson_bytes", H_FG_JSON)
-    return h_fg_csv(int(st.session_state.get("h_fgn", 250)), st.session_state.get("h_fgrank", "FanGraphs WAR"),
+    return h_fg_csv(int(top_n or st.session_state.get("h_fgn", 250)), st.session_state.get("h_fgrank", "FanGraphs WAR"),
                     latest_completed_season(), raw, label)
 
 
@@ -267,11 +323,7 @@ def batters():
         st.session_state.setdefault("h_fgn", 250)
         st.sidebar.number_input("Top N hitters", 50, 600, step=10, key="h_fgn")
         st.sidebar.radio("Rank by", ["FanGraphs WAR", "UD Pts"], horizontal=True, key="h_fgrank")
-        fgj = st.sidebar.file_uploader("Or upload projections_hitters.json", type=["json"], key="h_fgjson")
-        if fgj is not None:
-            st.session_state["h_fgjson_bytes"] = fgj.getvalue()
-        else:
-            st.session_state.pop("h_fgjson_bytes", None)
+        _stash_upload(st.sidebar, "Or upload projections_hitters.json", "h_fgjson", "h_fgjson_bytes", ["json"])
         try:
             raw, note = h_fg_current()
             st.sidebar.caption(note)
@@ -311,11 +363,20 @@ def batters():
         st.error(f"CSV is missing required columns: {missing}")
         st.stop()
 
+    ranks = ud_rankings_sidebar()
+    has_adp = ranks is not None
+    if has_adp:
+        data = adp_attach(data, ranks, "hitters")
+
     min_pa = st.sidebar.slider(
         "Minimum PA", 0, int(data["PA"].max()), int(min(100, data["PA"].max())), step=10, key="h_minpa"
     )
     all_teams = sorted(data["Team"].unique())
     teams_sel = st.sidebar.multiselect("Teams (empty = all)", all_teams, key="h_teams")
+    pos_sel, adp_only = [], False
+    if has_adp:
+        pos_sel = st.sidebar.multiselect("Position (empty = all)", ["OF", "IF"], key="h_pos")
+        adp_only = st.sidebar.checkbox("Only players with an ADP", key="h_adponly")
 
     with st.sidebar.expander("Scoring weights"):
         weights = {
@@ -331,8 +392,12 @@ def batters():
     pool["UD Pts rank"] = pool["UD Pts"].rank(ascending=False, method="min").astype(int)
     pool["UD Pts/PA rank"] = pool["UD Pts/PA"].rank(ascending=False, method="min").astype(int)
     view = pool[pool["Team"].isin(teams_sel)] if teams_sel else pool
+    if pos_sel:
+        view = view[view["Pos"].isin(pos_sel)]
+    if adp_only:
+        view = view[view["ADP"] < 240]
 
-    st.caption(f"{len(pool)} players with ≥ {min_pa} PA  ·  {len(view)} after team filter")
+    st.caption(f"{len(pool)} players with ≥ {min_pa} PA  ·  {len(view)} after filters")
 
     tab_lb, tab_lookup, tab_cmp, tab_team = st.tabs(
         ["Leaderboard", "Player lookup", "Compare", "Teams"]
@@ -340,11 +405,15 @@ def batters():
 
     # ----------------------------------------------------------------- leaderboard
     with tab_lb:
-        c1, c2 = st.columns([1, 2])
+        c1, c2, c3 = st.columns([1, 2, 1])
         metric = c1.radio("Metric", ["UD Pts", "UD Pts/PA"], horizontal=True, key="h_metric")
         n = c2.slider("Top N", 5, min(100, max(5, len(view))), min(25, max(5, len(view))), key="h_topn")
+        by_adp = has_adp and c3.radio("Order by", ["Projection", "ADP"], horizontal=True, key="h_order") == "ADP"
 
-        top = view.sort_values(metric, ascending=False).head(n)
+        if by_adp:  # ADP order (ties, i.e. no ADP, fall back to projection)
+            top = view.sort_values(["ADP", metric], ascending=[True, False]).head(n)
+        else:
+            top = view.sort_values(metric, ascending=False).head(n)
         fig = px.bar(
             top, x=metric, y="Label", color="Team", orientation="h",
             category_orders={"Label": top["Label"].tolist()},
@@ -354,13 +423,14 @@ def batters():
         fig.update_layout(height=max(350, 22 * len(top) + 120), legend_title_text="Team")
         st.plotly_chart(fig, use_container_width=True)
 
-        cols = ["Name", "Team", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
+        cols = ["Name", "Team"] + (["Pos", "ADP"] if has_adp else []) + ["PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
         st.dataframe(
             top[cols].reset_index(drop=True),
             use_container_width=True, hide_index=True,
             column_config={
                 "UD Pts": st.column_config.NumberColumn(format="%.0f"),
                 "UD Pts/PA": st.column_config.NumberColumn(format="%.3f"),
+                "ADP": st.column_config.NumberColumn(format="%.1f", help="240 = no ADP"),
             },
         )
 
@@ -380,6 +450,10 @@ def batters():
                 m[2].metric("PA", f"{p['PA']:.0f}")
                 m[3].metric("G", f"{p['G']:.0f}" if "G" in p else "–")
                 m[4].metric("Team", p["Team"])
+                if has_adp:
+                    a1 = st.columns(5)
+                    a1[0].metric("ADP", f"{p['ADP']:.1f}" if p["ADP"] < 240 else "none (240)")
+                    a1[1].metric("Position", p["Pos"])
 
                 left, right = st.columns(2)
 
@@ -489,10 +563,11 @@ def batters():
                 if all(pd.isna(v) for v in sv.values()):
                     col.caption("No Savant data (not qualified).")
 
-            show = ["Label", "PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
+            show = ["Label"] + (["Pos", "ADP"] if has_adp else []) + ["PA", "UD Pts", "UD Pts/PA", "UD Pts rank", "UD Pts/PA rank"]
             st.dataframe(sel[show].set_index("Label"), use_container_width=True,
                          column_config={"UD Pts": st.column_config.NumberColumn(format="%.0f"),
-                                        "UD Pts/PA": st.column_config.NumberColumn(format="%.3f")})
+                                        "UD Pts/PA": st.column_config.NumberColumn(format="%.3f"),
+                                        "ADP": st.column_config.NumberColumn(format="%.1f")})
 
     # ----------------------------------------------------------------- teams
     with tab_team:
@@ -619,10 +694,10 @@ def p_fg_csv(top_n: int, rank_by: str, sv_year: int, json_bytes: bytes, src_labe
     return tbl.to_csv(index=False).encode(), note
 
 
-def p_fg_current():
+def p_fg_current(top_n=None):
     from mlb_data import latest_completed_season
     raw, label = _fg_bytes("p_fgjson_bytes", P_FG_JSON)
-    return p_fg_csv(int(st.session_state.get("p_fgn", 200)), st.session_state.get("p_fgrank", "FanGraphs WAR"),
+    return p_fg_csv(int(top_n or st.session_state.get("p_fgn", 200)), st.session_state.get("p_fgrank", "FanGraphs WAR"),
                     latest_completed_season(), raw, label)
 
 
@@ -665,11 +740,7 @@ def pitchers():
         st.session_state.setdefault("p_fgn", 200)
         st.sidebar.number_input("Top N pitchers", 50, 600, step=10, key="p_fgn")
         st.sidebar.radio("Rank by", ["FanGraphs WAR", "UD Pts"], horizontal=True, key="p_fgrank")
-        fgj = st.sidebar.file_uploader("Or upload projections_pitchers.json", type=["json"], key="p_fgjson")
-        if fgj is not None:
-            st.session_state["p_fgjson_bytes"] = fgj.getvalue()
-        else:
-            st.session_state.pop("p_fgjson_bytes", None)
+        _stash_upload(st.sidebar, "Or upload projections_pitchers.json", "p_fgjson", "p_fgjson_bytes", ["json"])
         try:
             raw, note = p_fg_current()
             st.sidebar.caption(note)
@@ -694,11 +765,17 @@ def pitchers():
         st.error(f"CSV is missing required columns: {missing}")
         st.stop()
 
+    ranks = ud_rankings_sidebar()
+    has_adp = ranks is not None
+    if has_adp:
+        data = adp_attach(data, ranks, "pitchers")
+
     min_ip = st.sidebar.slider(
         "Minimum IP", 0, int(data["IP"].max()), int(min(30, data["IP"].max())), step=5, key="p_minip"
     )
     all_teams = sorted(data["Team"].unique())
     teams_sel = st.sidebar.multiselect("Teams (empty = all)", all_teams, key="p_teams")
+    adp_only = has_adp and st.sidebar.checkbox("Only pitchers with an ADP", key="p_adponly")
 
     with st.sidebar.expander("Scoring weights"):
         weights = {
@@ -714,19 +791,25 @@ def pitchers():
     pool["UD Pts rank"] = pool["UD Pts"].rank(ascending=False, method="min").astype(int)
     pool["UD Pts/G rank"] = pool["UD Pts/G"].rank(ascending=False, method="min").astype(int)
     view = pool[pool["Team"].isin(teams_sel)] if teams_sel else pool
+    if adp_only:
+        view = view[view["ADP"] < 240]
     rate_pct = p_rate_percentiles(pool)
 
-    st.caption(f"{len(pool)} pitchers with ≥ {min_ip} IP  ·  {len(view)} after team filter")
+    st.caption(f"{len(pool)} pitchers with ≥ {min_ip} IP  ·  {len(view)} after filters")
 
     tab_lb, tab_lookup, tab_cmp = st.tabs(["Leaderboard", "Pitcher lookup", "Compare"])
 
     # ----------------------------------------------------------------- leaderboard
     with tab_lb:
-        c1, c2 = st.columns([1, 2])
+        c1, c2, c3 = st.columns([1, 2, 1])
         metric = c1.radio("Metric", ["UD Pts", "UD Pts/G"], horizontal=True, key="p_metric")
         n = c2.slider("Top N", 5, min(100, max(5, len(view))), min(25, max(5, len(view))), key="p_topn")
+        by_adp = has_adp and c3.radio("Order by", ["Projection", "ADP"], horizontal=True, key="p_order") == "ADP"
 
-        top = view.sort_values(metric, ascending=False).head(n)
+        if by_adp:
+            top = view.sort_values(["ADP", metric], ascending=[True, False]).head(n)
+        else:
+            top = view.sort_values(metric, ascending=False).head(n)
         fig = px.bar(
             top, x=metric, y="Label", color="Team", orientation="h",
             category_orders={"Label": top["Label"].tolist()},
@@ -736,11 +819,12 @@ def pitchers():
         fig.update_layout(height=max(350, 22 * len(top) + 120), legend_title_text="Team")
         st.plotly_chart(fig, use_container_width=True)
 
-        cols = ["Name", "Team", "IP", "UD Pts", "UD Pts/G", "UD Pts rank", "UD Pts/G rank"]
+        cols = ["Name", "Team"] + (["ADP"] if has_adp else []) + ["IP", "UD Pts", "UD Pts/G", "UD Pts rank", "UD Pts/G rank"]
         st.dataframe(
             top[cols].reset_index(drop=True),
             use_container_width=True, hide_index=True,
             column_config={
+                "ADP": st.column_config.NumberColumn(format="%.1f", help="240 = no ADP"),
                 "IP": st.column_config.NumberColumn(format="%.0f"),
                 "UD Pts": st.column_config.NumberColumn(format="%.0f"),
                 "UD Pts/G": st.column_config.NumberColumn(format="%.2f"),
@@ -860,9 +944,10 @@ def pitchers():
                 if all(pd.isna(v) for v in sv.values()):
                     col.caption("No Savant data (not qualified).")
 
-            show = ["Label", "IP", "UD Pts", "UD Pts/G", "UD Pts rank", "UD Pts/G rank"]
+            show = ["Label"] + (["ADP"] if has_adp else []) + ["IP", "UD Pts", "UD Pts/G", "UD Pts rank", "UD Pts/G rank"]
             st.dataframe(sel[show].set_index("Label"), use_container_width=True,
-                         column_config={"IP": st.column_config.NumberColumn(format="%.0f"),
+                         column_config={"ADP": st.column_config.NumberColumn(format="%.1f"),
+                                        "IP": st.column_config.NumberColumn(format="%.0f"),
                                         "UD Pts": st.column_config.NumberColumn(format="%.0f"),
                                         "UD Pts/G": st.column_config.NumberColumn(format="%.2f")})
 
@@ -872,25 +957,24 @@ st.title("UD Projections Explorer")
 for _k in ("h_source", "h_fgn", "h_fgrank", "p_source", "p_fgn", "p_fgrank"):  # keep batter source settings while on other pages
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
-mode = st.radio("Player type", ["Batters", "Pitchers", "Analysis"], horizontal=True,
+mode = st.radio("Player type", ["Batters", "Pitchers", "Draft board", "Analysis"], horizontal=True,
                 key="mode", label_visibility="collapsed")
 if mode.endswith("Batters"):
     batters()
 elif mode.endswith("Pitchers"):
     pitchers()
 else:
-    from analysis_tab import analysis  # lazy: needs mlb_data.py next to app.py
-
-    def get_proj(kind):
-        """Projections for the Analysis tab: an upload still in session, else the default CSV."""
+    def get_proj(kind, full=False):
+        """Projections for the Draft board / Analysis: FanGraphs JSON (all rows when full=True), else an upload
+        still in session, else the default CSV. None if nothing is available."""
         if kind == "Hitters" and st.session_state.get("h_source", H_SRC_FG) == H_SRC_FG:
             try:
-                return h_load_data(h_fg_current()[0])
+                return h_load_data(h_fg_current(2000 if full else None)[0])
             except Exception:
                 pass  # fall through to the CSV
         if kind == "Pitchers" and st.session_state.get("p_source", H_SRC_FG) == H_SRC_FG:
             try:
-                return p_load_data(p_fg_current()[0])
+                return p_load_data(p_fg_current(2000 if full else None)[0])
             except Exception:
                 pass
         up = st.session_state.get("h_upload" if kind == "Hitters" else "p_upload")
@@ -903,4 +987,10 @@ else:
                 return loader(f.read())
         return None
 
-    analysis(H_DEFAULT_WEIGHTS, P_DEFAULT_WEIGHTS, get_proj, _match_key)
+    if mode == "Draft board":
+        from draft_board import draft_board  # lazy: needs adp_data.py and draft_board.py next to app.py
+        ud_rankings_sidebar()
+        draft_board(get_proj, ud_rankings_current, adp_attach, _match_key)
+    else:
+        from analysis_tab import analysis  # lazy: needs mlb_data.py next to app.py
+        analysis(H_DEFAULT_WEIGHTS, P_DEFAULT_WEIGHTS, get_proj, _match_key)
