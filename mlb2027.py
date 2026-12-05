@@ -957,12 +957,15 @@ st.title("UD Projections Explorer")
 for _k in ("h_source", "h_fgn", "h_fgrank", "p_source", "p_fgn", "p_fgrank"):  # keep batter source settings while on other pages
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
-mode = st.radio("Player type", ["Batters", "Pitchers", "Draft board", "Analysis"], horizontal=True,
+mode = st.radio("Player type", ["Batters", "Pitchers", "Draft board", "Analysis", "Schedule"], horizontal=True,
                 key="mode", label_visibility="collapsed")
 if mode.endswith("Batters"):
     batters()
 elif mode.endswith("Pitchers"):
     pitchers()
+elif mode == "Schedule":
+    from schedule_tab import schedule  # lazy: needs schedule_tab.py next to app.py
+    schedule()
 else:
     def get_proj(kind, full=False):
         """Projections for the Draft board / Analysis: FanGraphs JSON (all rows when full=True), else an upload
