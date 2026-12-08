@@ -329,9 +329,9 @@ def batters():
             st.sidebar.caption(note)
         except Exception as e:
             st.sidebar.warning(f"Could not use the FanGraphs file ({type(e).__name__}: {e}). Using your CSV instead.")
-            _fg_json_help("FanGraphs OOPSY hitters", H_FG_LINK, H_FG_JSON)
-        else:
-            _fg_json_help("FanGraphs OOPSY hitters", H_FG_LINK, H_FG_JSON)
+        _fg_json_help("FanGraphs OOPSY hitters", H_FG_LINK, H_FG_JSON)
+        st.sidebar.markdown(f"Pitchers: [FanGraphs OOPSY pitchers JSON]({P_FG_LINK}). Save it as `{P_FG_JSON}` "
+                            "next to `app.py`, or upload it on the Pitchers page.")
     if raw is None:
         upload = st.sidebar.file_uploader("Upload projections CSV", type=["csv", "tsv", "txt"], key="h_upload")
         if upload is not None:
