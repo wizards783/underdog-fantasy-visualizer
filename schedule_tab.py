@@ -48,17 +48,17 @@ def team_games(sched: dict, abbr: dict) -> pd.DataFrame:
 
 
 def series_list(games: pd.DataFrame) -> list[str]:
-    """One team's games (any order) -> ['@COLx3', 'vSEAx4', ...]. A new series starts when the opponent
+    """One team's games (any order) -> ['@COLx3', 'SEAx4', ...]. A new series starts when the opponent
     or home/away changes."""
     out, key, n = [], None, 0
     for r in games.sort_values(["date", "game_no"]).itertuples():
         k = (r.opp, r.home)
         if k != key and key is not None:
-            out.append(f"{'v' if key[1] else '@'}{key[0]}x{n}")
+            out.append(f"{'' if key[1] else '@'}{key[0]}x{n}")
             n = 0
         key, n = k, n + 1
     if key is not None:
-        out.append(f"{'v' if key[1] else '@'}{key[0]}x{n}")
+        out.append(f"{'' if key[1] else '@'}{key[0]}x{n}")
     return out
 
 
@@ -128,7 +128,7 @@ def schedule():
     labels = {r: f"R{r} ({_span(weeks[(r - 1) * WEEKS_PER_ROUND][2], weeks[r * WEEKS_PER_ROUND - 1][3])})"
               for r in range(1, N_ROUNDS + 1)}
     st.caption(" · ".join(labels.values()) + f" · {_span(start, end)}: {len(games) // 2} games. "
-               "Week counts are Mon-Sun; @ = away, v = home, x = games in the series within that round.")
+               "Week counts are Mon-Sun; @ = away (no prefix = home), x = games in the series within that round.")
 
     rounds = range(1, N_ROUNDS + 1) if rnd_pick == "All rounds" else [int(rnd_pick.split()[-1])]
     sort_col = "Total" if rnd_pick == "All rounds" else f"R{rounds[0]}"
