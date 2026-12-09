@@ -118,6 +118,96 @@ MEASURES = {
 }
 
 
+# ----------------------------------------------------------------- grid
+GRID_ROUNDS = 25
+# points over replacement: (upper bound, fill, text, legend label) - red below, gray near, blue above
+PAR_BINS = [(-150, "#b3261e", "#ffffff", "below -150"), (-50, "#f2a7a0", "#0b0b0b", "-150 to -50"),
+            (50, "#e4e3df", "#0b0b0b", "-50 to +50"), (150, "#9ec5f4", "#0b0b0b", "+50 to +150"),
+            (300, "#256abf", "#ffffff", "+150 to +300"), (np.inf, "#0d366b", "#ffffff", "above +300")]
+
+
+def grid_cells(drafted, n_cols, highlight):
+    """Snake board cells in ADP order. `drafted` has a PAR column; players whose index is not in `highlight`
+    are dimmed rather than removed, so everyone keeps their draft slot."""
+    cells = []
+    for i, (idx, p) in enumerate(drafted.head(n_cols * GRID_ROUNDS).iterrows()):
+        row, k = divmod(i, n_cols)
+        fill, ink = "", ""
+        if pd.notna(p["PAR"]):
+            fill, ink = next((f, t) for hi, f, t, _ in PAR_BINS if p["PAR"] <= hi)
+        if pd.isna(p["UD Pts"]):
+            pts, rate = "no projection", ""
+        else:
+            pitcher = p["Kind"] == "Pitcher"
+            r = p["UD Pts/G"] if pitcher else p["UD Pts/PA"]
+            pts = f"{p['UD Pts']:.0f} pts"
+            rate = "" if pd.isna(r) else f"{r:.2f}/{'G' if pitcher else 'PA'}"
+        cells.append({"row": row + 1, "col": (k if row % 2 == 0 else n_cols - 1 - k) + 1,
+                      "pick": f"{row + 1}.{k + 1:02d}", "adp": f"{p['ADP']:.1f}", "name": p["Name"],
+                      "meta": f"{p['Pos rank']} · {p['Team']}", "pts": pts, "rate": rate,
+                      "par": "" if pd.isna(p["PAR"]) else f"{p['PAR']:+.0f}",
+                      "fill": fill, "ink": ink, "dim": idx not in highlight})
+    return cells
+
+
+_GRID_CSS = """
+.wrap { overflow-x: auto; font-family: var(--st-font, sans-serif); color: var(--st-text-color, #222); }
+.grid { display: grid; gap: 2px; }
+.cell { border: 1px solid rgba(128,128,128,.3); border-radius: 4px; padding: 3px 5px; font-size: 11px;
+        line-height: 1.3; overflow: hidden; }
+.cell.dim { opacity: .18; }
+.top, .stat { display: flex; justify-content: space-between; flex-wrap: wrap; column-gap: 4px; }
+.top { font-size: 10px; opacity: .8; }
+.name { font-weight: 600; font-size: 12px; overflow-wrap: anywhere; }
+.par { font-weight: 700; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 12px; margin-bottom: 8px; }
+.sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 4px;
+      vertical-align: -2px; border: 1px solid rgba(128,128,128,.4); }
+"""
+
+_GRID_JS = """
+export default function ({ data, parentElement }) {
+  const root = parentElement.querySelector(".wrap");
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const legend = el("div", "legend");
+  legend.append(el("span", "", "Points over replacement:"));
+  for (const [label, color] of data.legend) {
+    const item = el("span");
+    const sw = el("span", "sw");
+    sw.style.background = color;
+    item.append(sw, label);
+    legend.append(item);
+  }
+  const grid = el("div", "grid");
+  grid.style.gridTemplateColumns = `repeat(${data.cols}, minmax(94px, 1fr))`;
+  grid.style.minWidth = `${data.cols * 96}px`;
+  for (const c of data.cells) {
+    const cell = el("div", "cell" + (c.dim ? " dim" : ""));
+    cell.style.gridRow = c.row;
+    cell.style.gridColumn = c.col;
+    if (c.fill) { cell.style.background = c.fill; cell.style.color = c.ink; }
+    cell.title = [`${c.name} (${c.meta})`, `Pick ${c.pick} · ADP ${c.adp}`, `${c.pts} ${c.rate}`.trim(),
+                  c.par ? `${c.par} over replacement` : ""].filter(Boolean).join("\\n");
+    const top = el("div", "top");
+    top.append(el("span", "", c.pick), el("span", "", "ADP " + c.adp));
+    const stat = el("div", "stat");
+    stat.append(el("span", "", c.pts), el("span", "", c.rate));
+    cell.append(top, el("div", "name", c.name), el("div", "", c.meta), stat);
+    if (c.par) cell.append(el("div", "par", "PAR " + c.par));
+    grid.append(cell);
+  }
+  root.replaceChildren(legend, grid);
+}
+"""
+
+_grid = st.components.v2.component("ud_projection_grid", html='<div class="wrap"></div>', css=_GRID_CSS, js=_GRID_JS)
+
+
 # ----------------------------------------------------------------- UI
 def draft_board(get_proj, get_ranks, attach, keyfn):
     """get_proj(kind, full=True) -> projection frame or None; get_ranks() -> rankings frame or None;
@@ -143,7 +233,7 @@ def draft_board(get_proj, get_ranks, attach, keyfn):
     min_pa = c1.number_input("Min PA (hitters without an ADP)", min_value=0, max_value=700, step=10, key="d_minpa")
     min_ip = c2.number_input("Min IP (pitchers without an ADP)", min_value=0, max_value=250, step=5, key="d_minip")
     pos_sel = c3.multiselect("Position", ["OF", "IF", "P"], key="d_pos", help="Empty = all positions.")
-    teams = c4.number_input("Teams in the draft", min_value=2, max_value=20, step=1, key="d_teams", help="Used only for draft rounds.")
+    teams = c4.number_input("Teams in the draft", min_value=2, max_value=20, step=1, key="d_teams", help="Columns on the board; also used for draft rounds.")
 
     h_att = attach(h_all, ranks, "hitters") if h_all is not None else None
     p_att = attach(p_all, ranks, "pitchers") if p_all is not None else None
@@ -166,6 +256,7 @@ def draft_board(get_proj, get_ranks, attach, keyfn):
         s1, s2 = st.columns([3, 1])
         q = s1.text_input("Search player or team", key="d_q")
         only_proj = s2.checkbox("Only with a projection", False, key="d_onlyproj")
+        k = st.slider("Replacement level = average of the top K undrafted players at the position", 1, 20, 5, key="d_k")
         t = shown[shown["ADP"] < CAP]
         if q.strip():
             ql = q.strip().lower()
@@ -177,8 +268,15 @@ def draft_board(get_proj, get_ranks, attach, keyfn):
         cols = {"ADP": "ADP", "Name": "Player", "Team": "Team", "Pos": "Pos", "Pos rank": "Pos rank (ADP)",
                 "UD Pts": "UD Pts", "UD Pts/PA": "UD Pts/PA", "UD Pts/G": "UD Pts/G", "Proj pos rank": "Pos rank (proj)",
                 "PAR": "Pts over repl.", "par_gap": "Value (places)"}
-        st.markdown(f"**Draft board** ({len(t)} players, ordered by ADP)")
-        st.dataframe(t[list(cols)].rename(columns=cols), hide_index=True, use_container_width=True, height=620, column_config={
+        drafted = board[board["ADP"] < CAP]
+        drafted = drafted.join(vt["PAR"]) if "PAR" in vt.columns else drafted.assign(PAR=np.nan)
+        _grid(key="d_grid", data={"cols": int(teams), "cells": grid_cells(drafted, int(teams), set(t.index)),
+                                  "legend": [(label, fill) for _, fill, _, label in PAR_BINS]})
+        st.caption("Snake order by ADP. Hitters show points per PA, pitchers points per game. Search, position and "
+                   "projection filters fade the other players so everyone keeps their slot.")
+
+        table = st.expander(f"Sortable table ({len(t)} players)")
+        table.dataframe(t[list(cols)].rename(columns=cols), hide_index=True, use_container_width=True, height=620, column_config={
             "ADP": st.column_config.NumberColumn(format="%.1f"),
             "UD Pts": st.column_config.NumberColumn(format="%.0f"),
             "UD Pts/PA": st.column_config.NumberColumn(format="%.3f"),
@@ -187,7 +285,7 @@ def draft_board(get_proj, get_ranks, attach, keyfn):
             "Pts over repl.": st.column_config.NumberColumn(format="%.0f"),
             "Value (places)": st.column_config.NumberColumn(format="%+.0f",
                 help="ADP rank minus rank by points over replacement. Positive = projects better than the draft slot.")})
-        st.caption("Pos rank (ADP) counts players at that position in ADP order. Value is positive when the player's "
+        table.caption("Pos rank (ADP) counts players at that position in ADP order. Value is positive when the player's "
                    "projected points over replacement rank ahead of where he is being drafted.")
 
         und = shown[(shown["ADP"] >= CAP) & shown["UD Pts"].notna()]
