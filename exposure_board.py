@@ -15,7 +15,7 @@ N_COLS, N_ROWS = 12, 25
 ROUNDS = 20  # only teams with this many picks are counted
 STORAGE_KEY = "ud_exposure_draft_csv_v1"
 KEEP_COLS = ["Picked At", "Pick Number", "Appearance", "First Name", "Last Name", "Team", "Position",
-             "Draft", "Draft Entry", "Tournament Title"]
+             "Draft", "Draft Entry", "Tournament Title", "Site"]
 REQUIRED = ["Picked At", "Pick Number", "Appearance", "First Name", "Last Name", "Draft Entry"]
 # rankings team names -> the abbreviations Underdog's draft export uses
 ABBR = {
@@ -41,12 +41,14 @@ def parse_history(raw: bytes) -> str:
     miss = [c for c in REQUIRED if c not in df.columns]
     if miss:
         raise ValueError(f"not an Underdog draft export; missing columns {miss}")
+    df["Site"] = "Underdog"  # the only site so far; DraftKings exports will set their own value
     return df[[c for c in KEEP_COLS if c in df.columns]].to_csv(index=False)
 
 
 def load_history(text: str) -> pd.DataFrame:
     df = pd.read_csv(io.StringIO(text), dtype=str)
     df["Pick Number"] = pd.to_numeric(df["Pick Number"], errors="coerce")
+    df["Site"] = df["Site"].fillna("Underdog") if "Site" in df.columns else "Underdog"  # older saved files
     df = df.dropna(subset=["Pick Number", "Appearance", "Draft Entry"])
     df["Name"] = (df["First Name"].fillna("") + " " + df["Last Name"].fillna("")).str.strip()
     return df.drop_duplicates(["Draft Entry", "Pick Number"])
@@ -110,12 +112,21 @@ def board_cells(adp: pd.DataFrame, counts: dict, n_teams: int, selected: list) -
     return cells
 
 
-def rosters(hist: pd.DataFrame, entries: list) -> pd.DataFrame:
+def local_time(values, tz: str | None = None) -> pd.Series:
+    """UTC 'Picked At' strings -> datetimes in the browser's time zone (UTC if unknown or invalid)."""
+    t = pd.to_datetime(values, utc=True, errors="coerce")
+    try:
+        return t.dt.tz_convert(tz or "UTC")
+    except Exception:
+        return t.dt.tz_convert("UTC")
+
+
+def rosters(hist: pd.DataFrame, entries: list, tz: str | None = None) -> pd.DataFrame:
     """One column per team (newest first), one row per round."""
     cols, seen = {}, {}
     groups = [hist[hist["Draft Entry"] == e].sort_values("Pick Number") for e in entries]
     for g in sorted(groups, key=lambda g: g["Picked At"].min(), reverse=True):
-        when = pd.to_datetime(g["Picked At"].min(), utc=True, errors="coerce")
+        when = local_time(g["Picked At"], tz).min()
         label = "?" if pd.isna(when) else f"{when:%b} {when.day}"
         label += f" · slot {int(g['Pick Number'].iloc[0])}"
         seen[label] = seen.get(label, 0) + 1
@@ -245,8 +256,9 @@ def _toggle_pick() -> None:
         st.session_state["exp_sel"] = sel
 
 
-def exposure_board(rankings_raw: bytes | None, keyfn) -> None:
-    st.title("Exposure board")
+def load_portfolio(rankings_raw: bytes | None, keyfn):
+    """Draft-history upload / browser storage plus data prep, shared by the Portfolio views.
+    Returns (adp, completed-team picks with 'pid', number of unfinished drafts), or None after showing why not."""
     _sync_storage()
     ss = st.session_state
     has_data = bool(ss.get("exp_csv"))
@@ -277,6 +289,11 @@ def exposure_board(rankings_raw: bytes | None, keyfn) -> None:
         st.warning(f"No completed {ROUNDS}-round teams in this file ({skipped} unfinished).")
         return
 
+    return adp, hist, skipped
+
+
+def exposure_board(adp: pd.DataFrame, hist: pd.DataFrame, skipped: int) -> None:
+    ss = st.session_state
     total = hist["Draft Entry"].nunique()
     overall = hist.groupby("pid")["Draft Entry"].nunique()
     names = dict(zip(hist["pid"], hist["Name"]))
@@ -308,4 +325,4 @@ def exposure_board(rankings_raw: bytes | None, keyfn) -> None:
                    + ", ".join(f"{names[p]} ({counts[p]})" for p in sorted(off, key=lambda p: -counts[p])))
     if entries:
         with st.expander(f"Rosters of these {len(entries)} teams"):
-            st.dataframe(rosters(hist, entries), width="stretch", height=740)
+            st.dataframe(rosters(hist, entries, getattr(st.context, "timezone", None)), width="stretch", height=740)
